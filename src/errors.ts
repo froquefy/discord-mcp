@@ -1,4 +1,4 @@
-import { DiscordAPIError } from "discord.js";
+import { DiscordAPIError, RateLimitError } from "discord.js";
 import { ZodError } from "zod";
 
 /** Plain-language hints for the Discord API error codes most likely to surface through these tools. */
@@ -30,6 +30,12 @@ export function formatToolError(err: unknown): string {
     const hint = DISCORD_ERROR_HINTS[code];
     const base = `Discord API error ${err.code} (HTTP ${err.status}): ${err.message}`;
     return hint ? `${base}. ${hint}` : base;
+  }
+  if (err instanceof RateLimitError) {
+    // Its message is empty; everything useful is in the fields.
+    const waitMs = Math.max(err.retryAfter, err.sublimitTimeout, err.timeToReset);
+    const scope = err.global ? "global" : err.sublimitTimeout > 0 ? "route sublimit" : err.scope;
+    return `Discord rate limit (${scope}) on ${err.method.toUpperCase()} ${err.route}: retry in about ${Math.ceil(waitMs / 1000)}s. The action was not performed; do not retry sooner.`;
   }
   return err instanceof Error ? err.message : String(err);
 }

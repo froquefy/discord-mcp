@@ -1,4 +1,5 @@
-import "dotenv/config";
+import { join, resolve } from "node:path";
+import { config as loadEnv } from "dotenv";
 import {
   Client,
   Events,
@@ -7,9 +8,17 @@ import {
   Options,
   type MessageMentionOptions,
   PermissionsBitField,
+  Status,
+  Sweepers,
+  type CloseEvent,
   type GuildTextBasedChannel,
 } from "discord.js";
 import { SWEEP } from "./constants.js";
+
+// MCP clients spawn the server from their own working directory, so a .env next to
+// the package (the documented location for from-source installs) is read too. The
+// working directory's file wins when both define a key.
+loadEnv({ path: [resolve(process.cwd(), ".env"), join(__dirname, "..", ".env")], quiet: true });
 
 /**
  * Initializes the Discord.js client with the gateway intents (privileged ones
@@ -22,6 +31,16 @@ const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 
 /** Maximum time to wait for the gateway to reach READY before giving up. */
 const LOGIN_TIMEOUT_MS = 30_000;
+
+/** Longest rate-limit wait absorbed silently; longer limits fail the call. */
+const MAX_RATE_LIMIT_WAIT_MS = 5_000;
+
+/** What the gateway close codes that end a session for good usually mean. */
+const FATAL_CLOSE_HINTS: Record<number, string> = {
+  4004: "the token is invalid or was reset; update DISCORD_TOKEN",
+  4013: "invalid intents were requested",
+  4014: "a privileged intent is not enabled in the Developer Portal; enable Server Members / Message Content there, or set DISCORD_GUILD_MEMBERS=false / DISCORD_MESSAGE_CONTENT=false",
+};
 
 /**
  * Reads a boolean env flag. Unset means `fallback`; false/0/no/off disables, anything
@@ -61,7 +80,16 @@ export const discord = new Client({
     ...(messageContentEnabled ? [GatewayIntentBits.MessageContent] : []),
     ...(guildMembersEnabled ? [GatewayIntentBits.GuildMembers] : []),
   ],
-  rest: { retries: 3, timeout: 15_000 },
+  rest: {
+    retries: 3,
+    timeout: 15_000,
+    // Waiting out a long rate limit blocks the tool call for minutes (channel renames
+    // allow 2 per 10 min) and the request still fires after the MCP client gave up, so
+    // the model retries into a growing queue. Fail fast instead; formatToolError says
+    // when to retry.
+    rejectOnRateLimit: (limit) =>
+      limit.sublimitTimeout > 0 || limit.retryAfter > MAX_RATE_LIMIT_WAIT_MS,
+  },
   sweepers: {
     ...Options.DefaultSweeperSettings,
     messages: SWEEP.messages,
@@ -81,19 +109,94 @@ export const discord = new Client({
 
 let discordReady = false;
 let loginPromise: Promise<void> | null = null;
+/** Set when a live session's gateway closed for good; the next login starts from a reset client. */
+let sessionDead = false;
 
 // Without an 'error' listener, an emitted client error crashes the Node process.
 discord.on(Events.Error, (err) => console.error("Discord client error:", err.message));
 discord.on(Events.ShardError, (err) => console.error("Discord shard error:", err.message));
-discord.on(Events.Invalidated, () => {
+// discord.js emits ShardDisconnect only for close codes it will not reconnect from, and
+// keeps reporting its last status afterwards, so isReady() stays true on a dead gateway.
+// (Events.Invalidated is declared but never emitted in discord.js 14.) A login attempt
+// in flight handles its own disconnect, see login().
+discord.on(Events.ShardDisconnect, (event: CloseEvent) => {
+  if (!discordReady) return;
+  const hint = FATAL_CLOSE_HINTS[event.code];
   console.error(
-    "Discord session invalidated: the connection is dead and the next tool call will re-login.",
+    `Discord gateway closed with code ${event.code}${hint ? ` (${hint})` : ""} and will not reconnect; the next tool call logs in again.`,
   );
   discordReady = false;
-  loginPromise = null;
+  sessionDead = true;
 });
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
+
+/**
+ * Tears the client down so no half-open session survives, then re-arms what
+ * Client#destroy disables for good: the cache sweepers and REST sweepers stop, and the
+ * WebSocket manager stays flagged destroyed with its last status. discord.js itself
+ * calls destroy() when login() fails, so a retry on the same client would otherwise run
+ * with no sweepers at all and let every cache grow without bound.
+ */
+async function resetClient(): Promise<void> {
+  await discord.destroy();
+  discord.sweepers = new Sweepers(discord as Client<true>, discord.options.sweepers ?? {});
+  (discord.rest as unknown as { setupSweepers(): void }).setupSweepers();
+  const ws = discord.ws as unknown as { destroyed: boolean; status: Status };
+  ws.destroyed = false;
+  ws.status = Status.Idle;
+}
+
+/** One login attempt: resolves on READY, rejects on failure, fatal close, or timeout. */
+async function login(token: string): Promise<void> {
+  if (sessionDead) {
+    await resetClient();
+    sessionDead = false;
+  }
+  let cleanup = () => {};
+  const ready = new Promise<void>((resolve, reject) => {
+    const onReady = () => resolve();
+    const onDisconnect = (event: CloseEvent) => {
+      const hint = FATAL_CLOSE_HINTS[event.code];
+      reject(
+        new Error(`Discord closed the gateway with code ${event.code}${hint ? `: ${hint}` : ""}.`),
+      );
+    };
+    const timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `Discord did not reach READY within ${LOGIN_TIMEOUT_MS / 1000}s. Check the token and network, and that the Server Members / Message Content privileged intents are enabled in the Developer Portal (or disabled here via DISCORD_GUILD_MEMBERS=false / DISCORD_MESSAGE_CONTENT=false).`,
+          ),
+        ),
+      LOGIN_TIMEOUT_MS,
+    );
+    discord.once(Events.ClientReady, onReady);
+    discord.on(Events.ShardDisconnect, onDisconnect);
+    cleanup = () => {
+      clearTimeout(timer);
+      discord.off(Events.ClientReady, onReady);
+      discord.off(Events.ShardDisconnect, onDisconnect);
+    };
+  });
+  ready.catch(() => {});
+
+  try {
+    try {
+      await discord.login(token);
+    } catch (err) {
+      throw new Error(`Discord login failed: ${(err as Error).message}`, { cause: err });
+    }
+    await ready;
+  } catch (err) {
+    cleanup();
+    // A timed-out attempt may still be connecting: destroy it so a late READY cannot
+    // land after a retry has started a second identify (which replays every guild).
+    await resetClient();
+    throw err;
+  }
+  cleanup();
+}
 
 /**
  * Lazily connects to Discord on first tool call.
@@ -101,12 +204,6 @@ discord.on(Events.Invalidated, () => {
  */
 export async function ensureConnected(): Promise<void> {
   if (discordReady) return;
-  // A late READY (after the 30s timeout cleared the listener) must not wedge the
-  // server forever: trust the client state, not only our flag.
-  if (discord.isReady()) {
-    discordReady = true;
-    return;
-  }
 
   if (!DISCORD_TOKEN) {
     throw new Error("DISCORD_TOKEN is required. Set it in your MCP client config or a .env file.");
@@ -114,40 +211,17 @@ export async function ensureConnected(): Promise<void> {
 
   // Cleared only once the attempt settles: a second login replays every guild into the caches.
   if (!loginPromise) {
-    loginPromise = (async () => {
-      let timer: NodeJS.Timeout | undefined;
-      let onReady!: () => void;
-      const ready = new Promise<void>((resolve, reject) => {
-        onReady = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        timer = setTimeout(() => {
-          discord.off(Events.ClientReady, onReady);
-          reject(
-            new Error(
-              `Discord did not reach READY within ${LOGIN_TIMEOUT_MS / 1000}s. Check the token and that the Server Members / Message Content privileged intents are enabled in the Developer Portal, or disable them via DISCORD_GUILD_MEMBERS=false / DISCORD_MESSAGE_CONTENT=false.`,
-            ),
-          );
-        }, LOGIN_TIMEOUT_MS);
-        discord.once(Events.ClientReady, onReady);
-      });
-      ready.catch(() => {});
-
-      try {
-        await discord.login(DISCORD_TOKEN);
-      } catch (err) {
-        clearTimeout(timer);
-        discord.off(Events.ClientReady, onReady);
-        throw new Error(`Discord login failed: ${(err as Error).message}`, { cause: err });
-      }
-      await ready;
-      discordReady = true;
-      console.error(`✅  Discord bot connected as ${discord.user?.tag}`);
-    })();
-    loginPromise.catch(() => {
-      loginPromise = null;
-    });
+    loginPromise = login(DISCORD_TOKEN).then(
+      () => {
+        discordReady = true;
+        loginPromise = null;
+        console.error(`✅  Discord bot connected as ${discord.user?.tag}`);
+      },
+      (err: unknown) => {
+        loginPromise = null;
+        throw err;
+      },
+    );
   }
 
   await loginPromise;
