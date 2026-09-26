@@ -9,12 +9,20 @@
 - `DISCORD_MCP_READ_ONLY=true` exposes only read-only tools, and `DISCORD_MCP_DISABLED_TOOLS` hides named tools while keeping the rest of their toolset. Every toolset mixes reads and writes, so `DISCORD_MCP_TOOLSETS` alone could not give a read-only server. Unknown tool names abort startup
 - `discord_get_server_stats` reports the online member count and announcement, stage, forum and media channel counts, and splits humans from bots exactly on request (`include_bot_count`)
 - `server.json` declares the optional env vars, so registry installers offer them
+- `discord_list_threads` lists active threads server-wide or per channel, and a channel's archived threads (public, and private where permitted) with `before` paging. Threads no longer leak into `discord_list_channels`, so this is the way to find them
+- Every forum tool accepts media channels, and `discord_get_forum_channels` lists them with a `type`
+- `discord_delete_forum_post` takes `dry_run`, true by default, like `discord_delete_channel`
+- `discord_get_forum_post` returns message embeds and attachment counts, plus the post body as `starterMessage` even when the post has more replies than `limit`
 
 ### Changed
 
 - Messages sent by the bot or a webhook no longer ping `@everyone` / `@here` unless `DISCORD_ALLOW_MASS_MENTIONS=true`, so text relayed from other users, or a prompt injection, cannot ping a whole server. User and role mentions are unaffected
 - Rate limits longer than 5 seconds, and route sublimits such as channel renames (2 per 10 minutes), fail the call with the route and the wait instead of blocking it for minutes and firing after the client gave up
 - `discord_get_server_stats`: `totalMembers` is Discord's fresh approximate count, and `humans` / `bots` are exact counts or `null`; the old `botsInCache` came from a member cache the sweeper empties every 15 minutes and is gone
+- `discord_list_channels` returns `{ categories: [{ id, name, position, channels }], uncategorized }` in Discord client order, with modern type names (`GuildAnnouncement`, not `GuildNews`) and each channel's position within its text-like or voice-like group. It was keyed by category name, so categories sharing a name (decorative separators) merged
+- `discord_get_forum_tags` returns `emoji_id` and `emoji_name` instead of `emoji`; `discord_set_forum_tags` accepts a tag `id` and `emoji_id`, and keeps the ids of tags it matches by name
+- `discord_find_channel_by_name` returns `parent_id`; `discord_list_guilds` returns `available` and nullable fields for guilds in an outage
+- `discord_get_invite` returns `null` for the counters its endpoint never includes, instead of `0` (which means unlimited / never expires)
 
 ### Fixed
 
@@ -25,6 +33,15 @@
 - A `.env` next to the package is read as well as the working directory's, since MCP clients spawn the server from their own directory
 - `discord_get_scheduled_event` returned a null or stale interested-user count from the cache
 - `discord_get_server_stats` counted cached threads as channels and reported a member total frozen at login when the Server Members intent was off
+- `discord_clone_channel` without `new_name` always failed with a 400
+- `discord_set_forum_tags` recreated every tag with a new id, stripping the tags from every existing post
+- `discord_edit_channel` silently dropped topic and slowmode on anything but text channels and reported success on an empty edit
+- `discord_update_forum_post` failed on archived posts (50083); they are unarchived for the edit and re-archived
+- `discord_set_channel_position` reported success for a position past the end of the channel's group, which does nothing
+- Cached threads appeared in `discord_list_channels` (grouped under their parent as if it were a category), `discord_find_channel_by_name` and the `discord_get_guild_info` channel count, and changed from call to call as the cache was swept
+- `discord_list_guilds` failed entirely while any guild was unavailable
+- `discord_get_guild_info` reported a member count frozen at login when the Server Members intent was off
+- Permission notes: `discord_create_forum_post` needs Send Messages, `discord_lock_channel_permissions` also needs Manage Channels
 
 ### Security
 
