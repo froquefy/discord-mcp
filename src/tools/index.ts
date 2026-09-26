@@ -70,7 +70,44 @@ export function selectModules(): ToolModule[] {
   return names.map((n) => allToolsets[n]);
 }
 
-const modules: ToolModule[] = selectModules();
+/**
+ * Per-tool gates applied on top of the toolset selection. Every toolset mixes reads
+ * and writes, so toolsets alone cannot give a read-only server:
+ * - `DISCORD_MCP_READ_ONLY=true` keeps only tools annotated `readOnlyHint: true`.
+ * - `DISCORD_MCP_DISABLED_TOOLS` (comma-separated tool names) drops those tools.
+ * Unknown tool names throw at startup, like unknown toolsets: a typo must not leave a
+ * destructive tool exposed that the operator believes is gone.
+ */
+export function applyToolGates(selected: ToolModule[]): ToolModule[] {
+  const readOnly = /^(true|1|yes|on)$/i.test(process.env.DISCORD_MCP_READ_ONLY?.trim() ?? "");
+  const disabled = new Set(
+    (process.env.DISCORD_MCP_DISABLED_TOOLS ?? "")
+      .split(",")
+      .map((n) => n.trim())
+      .filter(Boolean),
+  );
+  const known = new Set(
+    Object.values(allToolsets).flatMap((m) => m.definitions.map((d) => d.name)),
+  );
+  const unknown = [...disabled].filter((n) => !known.has(n));
+  if (unknown.length > 0)
+    throw new Error(
+      `Invalid DISCORD_MCP_DISABLED_TOOLS: unknown tool(s) ${unknown.map((n) => `"${n}"`).join(", ")}.`,
+    );
+  if (!readOnly && disabled.size === 0) return selected;
+  return selected.map((mod) => {
+    const kept = mod.definitions.filter(
+      (d) => !disabled.has(d.name) && (!readOnly || d.annotations?.readOnlyHint === true),
+    );
+    const names = new Set(kept.map((d) => d.name));
+    return {
+      definitions: kept,
+      handlers: new Map([...mod.handlers].filter(([name]) => names.has(name))),
+    };
+  });
+}
+
+const modules: ToolModule[] = applyToolGates(selectModules());
 
 /** One O(1) name→handler table merged from every module, built once at load. */
 const registry: Map<string, ToolHandler> = (() => {

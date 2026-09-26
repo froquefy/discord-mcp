@@ -55,6 +55,19 @@
           "isRequired": false,
           "format": "boolean",
           "default": "false"
+        },
+        {
+          "name": "DISCORD_MCP_READ_ONLY",
+          "description": "Expose only read-only tools from the selected toolsets.",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "DISCORD_MCP_DISABLED_TOOLS",
+          "description": "Comma-separated tool names to hide, e.g. discord_bulk_ban,discord_prune_members.",
+          "isRequired": false,
+          "format": "string"
         }
       ]
     },
@@ -104,6 +117,19 @@
           "isRequired": false,
           "format": "boolean",
           "default": "false"
+        },
+        {
+          "name": "DISCORD_MCP_READ_ONLY",
+          "description": "Expose only read-only tools from the selected toolsets.",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "DISCORD_MCP_DISABLED_TOOLS",
+          "description": "Comma-separated tool names to hide, e.g. discord_bulk_ban,discord_prune_members.",
+          "isRequired": false,
+          "format": "string"
         }
       ]
     }
