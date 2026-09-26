@@ -1,10 +1,54 @@
+import { DiscordAPIError, RESTJSONErrorCodes, type User } from "discord.js";
 import { z } from "zod";
-import { discord } from "../client.js";
+import { discord, allowListActive, isGuildAllowed } from "../client.js";
 import { buildEmbed, embedFieldsShape, refineEmbedTotal } from "../embeds.js";
 import { defineTool, defineModule, snowflake, intIn, structured } from "./define.js";
 
-const userId = snowflake.describe("Discord user ID (snowflake) of the DM recipient.");
+const userId = snowflake.describe(
+  "Discord user ID (snowflake) of the DM recipient. While DISCORD_ALLOWED_GUILDS is set, the user must be a member of an allowed server the bot is in.",
+);
 const messageId = snowflake.describe("ID of the target message within the DM conversation.");
+
+/** REST codes that mean "this user is not in that guild", as opposed to a failed check. */
+const NOT_A_MEMBER: ReadonlySet<number> = new Set([
+  RESTJSONErrorCodes.UnknownMember,
+  RESTJSONErrorCodes.UnknownUser,
+]);
+
+/**
+ * DMs carry no guild, so the allow-list would not bound them at all. While it is
+ * active, the user must belong to an allowed guild the bot is in. A single-member
+ * REST fetch answers that without the privileged Server Members intent; `force`
+ * skips a cache that can be stale when that intent is off.
+ * @throws {Error} If no allowed guild has the user as a member, or membership could not be checked.
+ */
+async function assertMemberOfAllowedGuild(userId: string): Promise<void> {
+  let failure: unknown;
+  for (const guild of discord.guilds.cache.values()) {
+    if (!isGuildAllowed(guild.id)) continue;
+    try {
+      await guild.members.fetch({ user: userId, force: true, cache: false });
+      return;
+    } catch (err) {
+      if (err instanceof DiscordAPIError && NOT_A_MEMBER.has(Number(err.code))) continue;
+      failure ??= err;
+    }
+  }
+  if (failure)
+    throw new Error(
+      `Could not verify that user ${userId} belongs to a server in DISCORD_ALLOWED_GUILDS: ${failure instanceof Error ? failure.message : String(failure)}`,
+      { cause: failure },
+    );
+  throw new Error(
+    `User ${userId} is not a member of any DISCORD_ALLOWED_GUILDS server the bot is in; while the allow-list is active, DM tools only reach members of allowed servers.`,
+  );
+}
+
+/** Resolves the DM recipient, enforcing the guild allow-list first when it is active. */
+async function fetchDmUser(userId: string): Promise<User> {
+  if (allowListActive()) await assertMemberOfAllowedGuild(userId);
+  return discord.users.fetch(userId);
+}
 
 /** Tool definitions for direct messages. */
 const tools = [
@@ -24,7 +68,7 @@ const tools = [
       content: z.string().describe("Plain-text body of the DM (max 2000 characters)."),
     }),
     handle: async ({ user_id, content }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const sent = await user.send(content);
       return {
         content: [
@@ -52,7 +96,7 @@ const tools = [
       })
       .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
     handle: async ({ user_id, content, ...embedArgs }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const sent = await user.send({
         content: content || undefined,
         embeds: [buildEmbed(embedArgs)],
@@ -85,7 +129,7 @@ const tools = [
         ),
     }),
     handle: async ({ user_id, message_id, content }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const dm = await user.createDM();
       const msg = await dm.messages.fetch({ message: message_id, cache: false });
       if (msg.author.id !== discord.user?.id)
@@ -118,7 +162,7 @@ const tools = [
       })
       .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
     handle: async ({ user_id, message_id, content, ...embedArgs }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const dm = await user.createDM();
       const msg = await dm.messages.fetch({ message: message_id, cache: false });
       if (msg.author.id !== discord.user?.id)
@@ -153,7 +197,7 @@ const tools = [
       message_id: messageId,
     }),
     handle: async ({ user_id, message_id }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const dm = await user.createDM();
       const msg = await dm.messages.fetch({ message: message_id, cache: false });
       if (msg.author.id !== discord.user?.id)
@@ -189,7 +233,7 @@ const tools = [
       ),
     }),
     handle: async ({ user_id, limit }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const dm = await user.createDM();
       const messages = await dm.messages.fetch({ limit, cache: false });
       const result = [...messages.values()]
@@ -221,7 +265,7 @@ const tools = [
       content: z.string().describe("Plain-text body of the reply (max 2000 characters)."),
     }),
     handle: async ({ user_id, message_id, content }) => {
-      const user = await discord.users.fetch(user_id);
+      const user = await fetchDmUser(user_id);
       const dm = await user.createDM();
       const target = await dm.messages.fetch({ message: message_id, cache: false });
       const sent = await target.reply(content);
