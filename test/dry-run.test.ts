@@ -1,5 +1,6 @@
 import { test, mock, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { Collection, MessageType } from "discord.js";
 import { discord } from "../src/client.js";
 import messages from "../src/tools/messages.js";
 import channels from "../src/tools/channels.js";
@@ -40,7 +41,16 @@ test("bulk_delete_messages: default previews via fetch; dry_run:false calls bulk
     guildId: GUILD,
     isDMBased: () => false,
     isTextBased: () => true,
-    messages: { fetch: async () => ({ filter: () => ({ size: 1 }), size: 3 }) },
+    // The handler filters the fetched collection itself, so the stub returns a real one.
+    messages: {
+      fetch: async () =>
+        new Collection(
+          ["444444444444444441", "444444444444444442", "444444444444444443"].map((id) => [
+            id,
+            { id, type: MessageType.Default, createdTimestamp: Date.now() },
+          ]),
+        ),
+    },
     bulkDelete: async (...args: unknown[]) => {
       bulkCalls.push(args);
       return { size: 3 };

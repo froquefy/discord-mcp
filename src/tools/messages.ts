@@ -1,10 +1,12 @@
 import {
   ChannelType,
+  Constants,
   TextChannel,
   PublicThreadChannel,
   PrivateThreadChannel,
   Message,
   MessageReaction,
+  MessageType,
   Routes,
   SnowflakeUtil,
   DiscordAPIError,
@@ -101,6 +103,12 @@ function findReaction(msg: Message, emoji: string): MessageReaction | undefined 
   const key = customId ? (customId[1] ?? customId[2]) : emoji;
   return msg.reactions.cache.get(key);
 }
+
+/**
+ * System message types Discord refuses to delete (thread starter, call, recipient and
+ * channel name/icon notices), kept out of bulk-delete payloads and previews alike.
+ */
+const UNDELETABLE_TYPES: ReadonlySet<MessageType> = new Set(Constants.UndeletableMessageTypes);
 
 /** Mirrors discord.js `User#tag`, which raw API users lack. Both "0" and "0000" mean migrated. */
 function userTag(user: { username: string; discriminator: string }): string {
@@ -342,7 +350,7 @@ const tools = [
   defineTool({
     name: "discord_bulk_delete_messages",
     description:
-      "Permanently delete multiple recent messages in one call. IRREVERSIBLE. SAFE BY DEFAULT: dry_run is true unless explicitly set to false, so call it first to preview, then re-call with dry_run:false to actually delete. Discord only allows bulk-deleting messages younger than 14 days; older ones are skipped. Requires the Manage Messages permission. Returns the number deleted.",
+      "Permanently delete multiple recent messages in one call. IRREVERSIBLE. SAFE BY DEFAULT: dry_run is true unless explicitly set to false, so call it first to preview the exact message IDs, then re-call with dry_run:false to actually delete. Both modes fetch the `count` most recent messages and skip those Discord cannot bulk-delete: messages older than 14 days and undeletable system messages (thread starter, call, recipient and channel name/icon change notices). Messages posted between the preview and the real call shift that window. Requires the Manage Messages permission. Returns the number deleted.",
     annotations: {
       title: "Bulk delete messages",
       readOnlyHint: false,
@@ -364,23 +372,46 @@ const tools = [
     }),
     handle: async ({ channel_id, count, dry_run }) => {
       const channel = await getTextChannel(channel_id);
+      // One fetch feeds both modes, so the preview lists exactly what the real call sends.
+      const recent = await channel.messages.fetch({ limit: count, cache: false });
+      const cutoff = Date.now() - Constants.MaxBulkDeletableMessageAge;
+      const tooOld = recent.filter((m) => m.createdTimestamp <= cutoff).size;
+      const system = recent.filter(
+        (m) => m.createdTimestamp > cutoff && UNDELETABLE_TYPES.has(m.type),
+      ).size;
+      const deletable = recent.filter(
+        (m) => m.createdTimestamp > cutoff && !UNDELETABLE_TYPES.has(m.type),
+      );
+      const skipped = `${tooOld} older than 14 days and ${system} undeletable system messages skipped`;
       if (dry_run) {
-        const recent = await channel.messages.fetch({ limit: count, cache: false });
-        const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
-        const deletable = recent.filter((m) => m.createdTimestamp > cutoff).size;
+        const ids = deletable.size ? ` IDs: ${[...deletable.keys()].join(", ")}.` : "";
         return {
           content: [
             {
               type: "text",
-              text: `🔍 Dry run: ${deletable} of the ${recent.size} most recent messages in #${channel.name} would be deleted (${recent.size - deletable} older than 14 days are skipped). Re-call with dry_run:false to delete.`,
+              text: `🔍 Dry run: ${deletable.size} of the ${recent.size} most recent messages in #${channel.name} would be deleted (${skipped}).${ids} Re-call with dry_run:false to delete.`,
             },
           ],
         };
       }
-      const deleted = await channel.bulkDelete(count, true);
+      if (deletable.size === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `✅ Nothing to delete: none of the ${recent.size} most recent messages in #${channel.name} can be bulk-deleted (${skipped}).`,
+            },
+          ],
+        };
+      }
+      // filterOld re-checks the age at send time, in case the fetch straddled the cutoff.
+      const deleted = await channel.bulkDelete(deletable, true);
       return {
         content: [
-          { type: "text", text: `✅ Deleted ${deleted.size} messages in #${channel.name}.` },
+          {
+            type: "text",
+            text: `✅ Deleted ${deleted.size} messages in #${channel.name} (${skipped}).`,
+          },
         ],
       };
     },
@@ -672,7 +703,7 @@ const tools = [
   defineTool({
     name: "discord_remove_reactions",
     description:
-      "Remove reactions from a message. With no emoji: removes ALL reactions. With emoji only: removes every reaction of that emoji. With emoji and user_id: removes that one user's reaction. Removing all reactions or another user's reaction requires the Manage Messages permission. Use discord_add_reaction to add.",
+      "Remove reactions from a message. With no emoji: removes ALL reactions. With emoji only: removes every reaction of that emoji. With emoji and user_id: removes that one user's reaction (user_id without emoji is rejected). Removing all reactions or another user's reaction requires the Manage Messages permission. Use discord_add_reaction to add.",
     annotations: {
       title: "Remove reactions",
       readOnlyHint: false,
@@ -680,27 +711,35 @@ const tools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    schema: z.object({
-      channel_id: channelId.describe(
-        "ID (snowflake) of the channel or thread containing the message.",
-      ),
-      message_id: messageId.describe("ID of the message to remove reactions from."),
-      emoji: z
-        .string()
-        .optional()
-        .describe(
-          "Unicode emoji or custom emoji 'name:id'. Omit to remove ALL reactions on the message.",
+    schema: z
+      .object({
+        channel_id: channelId.describe(
+          "ID (snowflake) of the channel or thread containing the message.",
         ),
-      user_id: snowflake
-        .optional()
-        .describe(
-          "Remove only this user's reaction for the given emoji. Requires emoji to be set.",
-        ),
-    }),
+        message_id: messageId.describe("ID of the message to remove reactions from."),
+        emoji: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Unicode emoji or custom emoji 'name:id'. Omit to remove ALL reactions on the message.",
+          ),
+        user_id: snowflake
+          .optional()
+          .describe(
+            "Remove only this user's reaction for the given emoji. Requires emoji to be set.",
+          ),
+      })
+      // Without this, user_id alone would fall through to removeAll() and wipe every reaction.
+      .refine((args) => args.user_id === undefined || args.emoji !== undefined, {
+        message:
+          "user_id requires emoji: name the emoji whose reaction to remove. Without emoji the call removes ALL reactions from the message.",
+        path: ["emoji"],
+      }),
     handle: async ({ channel_id, message_id, emoji, user_id }) => {
       const channel = await getTextChannel(channel_id);
       const msg = await channel.messages.fetch({ message: message_id, cache: false });
-      if (!emoji) {
+      if (emoji === undefined) {
         await msg.reactions.removeAll();
         return {
           content: [{ type: "text", text: `✅ All reactions removed from message ${msg.id}.` }],
