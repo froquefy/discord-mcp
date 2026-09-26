@@ -7,6 +7,10 @@ import { defineTool, defineModule, snowflake, guildId, httpUrl, structured } fro
 const webhookId = snowflake.describe("ID (snowflake) of the webhook.");
 const webhookToken = z.string().describe("Secret token of the webhook.");
 const messageId = snowflake.describe("ID of the webhook message.");
+/** Webhooks live on a channel; a thread of that channel is addressed per request. */
+const messageThreadId = snowflake.describe(
+  "ID (snowflake) of the thread holding the message, when it was sent into a thread or forum post of the webhook's channel. Discord cannot find the message without it.",
+);
 
 const webhookSummary = z.object({
   id: z.string(),
@@ -35,7 +39,7 @@ const tools = [
   defineTool({
     name: "discord_create_webhook",
     description:
-      "Create a webhook on a channel and return its ID and token. SECURITY: the returned token grants anyone the ability to post as this webhook without authentication; treat it as a secret. Requires the Manage Webhooks permission. Use the returned id+token with discord_send_webhook_message.",
+      "Create a webhook on a channel and return its ID and token. SECURITY: the returned token grants anyone the ability to post as this webhook without authentication; treat it as a secret. Threads cannot own webhooks: create it on the parent channel and pass thread_id when sending. Requires the Manage Webhooks permission. Use the returned id+token with discord_send_webhook_message.",
     annotations: {
       title: "Create webhook",
       readOnlyHint: false,
@@ -50,6 +54,11 @@ const tools = [
     }),
     handle: async ({ channel_id, name, avatar }) => {
       const channel = await fetchChannelChecked(channel_id);
+      // discord.js mixes createWebhook into threads at runtime even though Discord rejects it.
+      if (channel?.isThread())
+        throw new Error(
+          `Channel ${channel_id} is a thread, and webhooks belong to its parent channel${channel.parentId ? ` (${channel.parentId})` : ""}. Create the webhook there, then pass thread_id=${channel_id} to discord_send_webhook_message to post into this thread.`,
+        );
       if (!channel || !("createWebhook" in channel))
         throw new Error("Channel does not support webhooks.");
       const webhook = await channel.createWebhook({ name, avatar: avatar ?? undefined });
@@ -67,7 +76,7 @@ const tools = [
   defineTool({
     name: "discord_send_webhook_message",
     description:
-      "Send a message through a webhook using its ID and token (no bot permissions needed; the token authorizes the send). Supports per-message username/avatar overrides and up to 10 embeds. At least one of content or embeds is required. Returns the new message ID.",
+      "Send a message through a webhook using its ID and token (no bot permissions needed; the token authorizes the send). Supports per-message username/avatar overrides and up to 10 embeds. At least one of content or embeds is required. Post into a thread of the webhook's channel with thread_id; for a forum or media channel webhook, pass thread_name (and optionally applied_tags) to open a new post instead. Returns the new message ID.",
     annotations: {
       title: "Send webhook message",
       readOnlyHint: false,
@@ -75,29 +84,70 @@ const tools = [
       idempotentHint: false,
       openWorldHint: true,
     },
-    schema: z.object({
-      webhook_id: webhookId.describe("ID (snowflake) of the webhook to send through."),
-      webhook_token: webhookToken.describe(
-        "Secret token of the webhook (from discord_create_webhook, or discord_list_webhooks with include_tokens:true).",
-      ),
-      content: z
-        .string()
-        .optional()
-        .describe(
-          "Plain-text body of the message (max 2000 characters). Optional if embeds are provided.",
+    schema: z
+      .object({
+        webhook_id: webhookId.describe("ID (snowflake) of the webhook to send through."),
+        webhook_token: webhookToken.describe(
+          "Secret token of the webhook (from discord_create_webhook, or discord_list_webhooks with include_tokens:true).",
         ),
-      username: z
-        .string()
-        .optional()
-        .describe("Override the webhook's default display name for this message."),
-      avatar_url: httpUrl
-        .optional()
-        .describe("Override the webhook's default avatar for this message."),
-      embeds: embedArraySchema
-        .optional()
-        .describe("Up to 10 embed objects to attach to the webhook message."),
-    }),
-    handle: async ({ webhook_id, webhook_token, content, username, avatar_url, embeds }) => {
+        content: z
+          .string()
+          .optional()
+          .describe(
+            "Plain-text body of the message (max 2000 characters). Optional if embeds are provided.",
+          ),
+        username: z
+          .string()
+          .optional()
+          .describe("Override the webhook's default display name for this message."),
+        avatar_url: httpUrl
+          .optional()
+          .describe("Override the webhook's default avatar for this message."),
+        embeds: embedArraySchema
+          .optional()
+          .describe("Up to 10 embed objects to attach to the webhook message."),
+        thread_id: snowflake
+          .optional()
+          .describe(
+            "Post into this thread of the webhook's channel (for a forum or media webhook, an existing post) instead of the channel itself. Mutually exclusive with thread_name.",
+          ),
+        thread_name: z
+          .string()
+          .min(1)
+          .max(100)
+          .optional()
+          .describe(
+            "Forum or media channel webhooks only: open a new post with this title (1-100 characters), with this message as its first message. Mutually exclusive with thread_id.",
+          ),
+        applied_tags: z
+          .array(snowflake)
+          .min(1)
+          .max(5)
+          .optional()
+          .describe(
+            "With thread_name only: IDs (snowflakes) of up to 5 forum tags to apply to the new post (see discord_get_forum_tags).",
+          ),
+      })
+      .refine((a) => a.thread_id === undefined || a.thread_name === undefined, {
+        message:
+          "Pass thread_id to post in an existing thread, or thread_name to open a new forum post, not both.",
+        path: ["thread_name"],
+      })
+      .refine((a) => a.applied_tags === undefined || a.thread_name !== undefined, {
+        message: "applied_tags only applies when thread_name opens a new forum post.",
+        path: ["applied_tags"],
+      }),
+    handle: async ({
+      webhook_id,
+      webhook_token,
+      content,
+      username,
+      avatar_url,
+      embeds,
+      thread_id,
+      thread_name,
+      applied_tags,
+    }) => {
       if (!webhook_token) throw new Error("webhook_token is required.");
       if (allowListActive()) {
         const guildOfWebhook = (await discord.fetchWebhook(webhook_id, webhook_token)).guildId;
@@ -114,11 +164,21 @@ const tools = [
         if (username) sendOptions.username = username;
         if (avatar_url) sendOptions.avatarURL = avatar_url;
         if (embeds) sendOptions.embeds = embeds.map((e) => buildEmbed(e));
+        if (thread_id) sendOptions.threadId = thread_id;
+        if (thread_name) sendOptions.threadName = thread_name;
+        if (applied_tags) sendOptions.appliedTags = applied_tags;
         if (!sendOptions.content && !sendOptions.embeds) {
           throw new Error("At least one of content or embeds is required.");
         }
         const sent = await client.send(sendOptions);
-        return { content: [{ type: "text", text: `✅ Webhook message sent (id: ${sent.id}).` }] };
+        const where = thread_name
+          ? ` as new post "${thread_name}" (thread id: ${sent.channel_id})`
+          : thread_id
+            ? ` in thread ${thread_id}`
+            : "";
+        return {
+          content: [{ type: "text", text: `✅ Webhook message sent${where} (id: ${sent.id}).` }],
+        };
       } finally {
         client.destroy();
       }
@@ -233,7 +293,7 @@ const tools = [
   defineTool({
     name: "discord_edit_webhook_message",
     description:
-      "Edit a message previously sent through a webhook, using the webhook's ID and token. Replaces the provided fields. Requires the original webhook token. Returns a confirmation.",
+      "Edit a message previously sent through a webhook, using the webhook's ID and token. Replaces the provided fields. Pass thread_id when the message is in a thread or forum post. Requires the original webhook token. Returns a confirmation.",
     annotations: {
       title: "Edit webhook message",
       readOnlyHint: false,
@@ -252,8 +312,9 @@ const tools = [
       embeds: embedArraySchema
         .optional()
         .describe("Up to 10 embed objects to attach to the webhook message."),
+      thread_id: messageThreadId.optional(),
     }),
-    handle: async ({ webhook_id, webhook_token, message_id, content, embeds }) => {
+    handle: async ({ webhook_id, webhook_token, message_id, content, embeds, thread_id }) => {
       if (!webhook_token) throw new Error("webhook_token is required.");
       if (allowListActive()) {
         const guildOfWebhook = (await discord.fetchWebhook(webhook_id, webhook_token)).guildId;
@@ -268,6 +329,7 @@ const tools = [
         const editOptions: Record<string, unknown> = {};
         if (content !== undefined) editOptions.content = content;
         if (embeds) editOptions.embeds = embeds.map((e) => buildEmbed(e));
+        if (thread_id) editOptions.threadId = thread_id;
         await client.editMessage(message_id, editOptions);
         return { content: [{ type: "text", text: `✅ Webhook message ${message_id} edited.` }] };
       } finally {
@@ -279,7 +341,7 @@ const tools = [
   defineTool({
     name: "discord_delete_webhook_message",
     description:
-      "Permanently delete a message that was sent through a webhook, using the webhook's ID and token. IRREVERSIBLE. Requires the original webhook token.",
+      "Permanently delete a message that was sent through a webhook, using the webhook's ID and token. IRREVERSIBLE. Pass thread_id when the message is in a thread or forum post. Requires the original webhook token.",
     annotations: {
       title: "Delete webhook message",
       readOnlyHint: false,
@@ -291,8 +353,9 @@ const tools = [
       webhook_id: webhookId.describe("ID (snowflake) of the webhook that sent the message."),
       webhook_token: webhookToken.describe("Secret token of the webhook."),
       message_id: messageId.describe("ID of the webhook message to delete."),
+      thread_id: messageThreadId.optional(),
     }),
-    handle: async ({ webhook_id, webhook_token, message_id }) => {
+    handle: async ({ webhook_id, webhook_token, message_id, thread_id }) => {
       if (!webhook_token) throw new Error("webhook_token is required.");
       if (allowListActive()) {
         const guildOfWebhook = (await discord.fetchWebhook(webhook_id, webhook_token)).guildId;
@@ -304,7 +367,7 @@ const tools = [
       }
       const client = new WebhookClient({ id: webhook_id, token: webhook_token });
       try {
-        await client.deleteMessage(message_id);
+        await client.deleteMessage(message_id, thread_id);
         return { content: [{ type: "text", text: `✅ Webhook message ${message_id} deleted.` }] };
       } finally {
         client.destroy();
@@ -315,12 +378,13 @@ const tools = [
   defineTool({
     name: "discord_fetch_webhook_message",
     description:
-      "Fetch a single message sent through a webhook (id, content, embed count, timestamp), using the webhook's ID and token. Read-only. Requires the original webhook token.",
+      "Fetch a single message sent through a webhook (id, content, embed count, timestamp), using the webhook's ID and token. Pass thread_id when the message is in a thread or forum post. Read-only. Requires the original webhook token.",
     annotations: { title: "Fetch webhook message", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       webhook_id: webhookId.describe("ID (snowflake) of the webhook that sent the message."),
       webhook_token: webhookToken.describe("Secret token of the webhook."),
       message_id: messageId.describe("ID of the webhook message to fetch."),
+      thread_id: messageThreadId.optional(),
     }),
     outputSchema: z.object({
       id: z.string(),
@@ -328,7 +392,7 @@ const tools = [
       embeds: z.number(),
       timestamp: z.string(),
     }),
-    handle: async ({ webhook_id, webhook_token, message_id }) => {
+    handle: async ({ webhook_id, webhook_token, message_id, thread_id }) => {
       if (!webhook_token) throw new Error("webhook_token is required.");
       if (allowListActive()) {
         const guildOfWebhook = (await discord.fetchWebhook(webhook_id, webhook_token)).guildId;
@@ -340,7 +404,7 @@ const tools = [
       }
       const client = new WebhookClient({ id: webhook_id, token: webhook_token });
       try {
-        const msg = await client.fetchMessage(message_id);
+        const msg = await client.fetchMessage(message_id, { threadId: thread_id });
         return structured({
           id: msg.id,
           content: msg.content,
