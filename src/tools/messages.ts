@@ -12,7 +12,7 @@ import {
 import { z } from "zod";
 import { discord, getTextChannel, fetchChannelChecked } from "../client.js";
 import { MAX_FETCH_LIMIT, DEFAULTS, AUTO_ARCHIVE_DURATIONS } from "../constants.js";
-import { buildEmbed, embedFieldsShape, embedArraySchema } from "../embeds.js";
+import { buildEmbed, embedFieldsShape, embedArraySchema, refineEmbedTotal } from "../embeds.js";
 import { defineModule, defineTool, snowflake, guildId, intIn, structured } from "./define.js";
 
 const channelId = snowflake.describe("ID (snowflake) of the channel or thread.");
@@ -396,10 +396,12 @@ const tools = [
       idempotentHint: false,
       openWorldHint: true,
     },
-    schema: z.object({
-      channel_id: snowflake.describe("ID (snowflake) of the target channel or thread."),
-      ...embedFieldsShape,
-    }),
+    schema: z
+      .object({
+        channel_id: snowflake.describe("ID (snowflake) of the target channel or thread."),
+        ...embedFieldsShape,
+      })
+      .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
     handle: async ({ channel_id, ...embedArgs }) => {
       const channel = await getTextChannel(channel_id);
       const sent = await channel.send({ embeds: [buildEmbed(embedArgs)] });
@@ -419,15 +421,17 @@ const tools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    schema: z.object({
-      channel_id: channelId.describe(
-        "ID (snowflake) of the channel or thread containing the message.",
-      ),
-      message_id: messageId.describe(
-        "ID of the message to edit. Must be a message authored by this bot (an embed is added if it has none).",
-      ),
-      ...embedFieldsShape,
-    }),
+    schema: z
+      .object({
+        channel_id: channelId.describe(
+          "ID (snowflake) of the channel or thread containing the message.",
+        ),
+        message_id: messageId.describe(
+          "ID of the message to edit. Must be a message authored by this bot (an embed is added if it has none).",
+        ),
+        ...embedFieldsShape,
+      })
+      .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
     handle: async ({ channel_id, message_id, ...embedArgs }) => {
       const channel = await getTextChannel(channel_id);
       const msg = await channel.messages.fetch({ message: message_id, cache: false });

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { discord } from "../client.js";
-import { buildEmbed, embedFieldsShape } from "../embeds.js";
+import { buildEmbed, embedFieldsShape, refineEmbedTotal } from "../embeds.js";
 import { defineTool, defineModule, snowflake, intIn, structured } from "./define.js";
 
 const userId = snowflake.describe("Discord user ID (snowflake) of the DM recipient.");
@@ -44,11 +44,13 @@ const tools = [
       idempotentHint: false,
       openWorldHint: true,
     },
-    schema: z.object({
-      user_id: userId,
-      content: z.string().optional().describe("Optional plain text shown above the embed."),
-      ...embedFieldsShape,
-    }),
+    schema: z
+      .object({
+        user_id: userId,
+        content: z.string().optional().describe("Optional plain text shown above the embed."),
+        ...embedFieldsShape,
+      })
+      .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
     handle: async ({ user_id, content, ...embedArgs }) => {
       const user = await discord.users.fetch(user_id);
       const sent = await user.send({
@@ -107,12 +109,14 @@ const tools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    schema: z.object({
-      user_id: userId,
-      message_id: messageId,
-      content: z.string().optional().describe("Optional new plain text shown above the embed."),
-      ...embedFieldsShape,
-    }),
+    schema: z
+      .object({
+        user_id: userId,
+        message_id: messageId,
+        content: z.string().optional().describe("Optional new plain text shown above the embed."),
+        ...embedFieldsShape,
+      })
+      .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
     handle: async ({ user_id, message_id, content, ...embedArgs }) => {
       const user = await discord.users.fetch(user_id);
       const dm = await user.createDM();
