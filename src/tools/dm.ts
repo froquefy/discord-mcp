@@ -3,6 +3,15 @@ import { z } from "zod";
 import { discord, allowListActive, isGuildAllowed } from "../client.js";
 import { buildEmbed, embedFieldsShape, refineEmbedTotal } from "../embeds.js";
 import { defineTool, defineModule, snowflake, intIn, structured } from "./define.js";
+import {
+  beforeCursor,
+  afterCursor,
+  aroundCursor,
+  sinceInstant,
+  hasSingleCursor,
+  cursorForInstant,
+  SINGLE_CURSOR_MESSAGE,
+} from "./messages.js";
 
 const userId = snowflake.describe(
   "Discord user ID (snowflake) of the DM recipient. While DISCORD_ALLOWED_GUILDS is set, the user must be a member of an allowed server the bot is in.",
@@ -213,14 +222,24 @@ const tools = [
   defineTool({
     name: "discord_read_dms",
     description:
-      "Read the most recent messages from the bot's DM conversation with a user, oldest-to-newest. Returns { messages: [...] } with id, author, content, embed count, timestamp. Read-only.",
+      "Read messages from the bot's DM conversation with a user, oldest-to-newest: the most recent ones by default, or a page of history via one cursor (before, after, around, or since). Page backwards by re-calling with before set to the id of the oldest message received, which walks past the 100-message per-call cap. Returns { messages: [...] } with id, author, content, embed count, timestamp. Read-only.",
     annotations: { title: "Read DMs", readOnlyHint: true, openWorldHint: true },
-    schema: z.object({
-      user_id: userId,
-      limit: intIn(1, 100)
-        .default(20)
-        .describe("How many recent messages to fetch (1–100). Default 20."),
-    }),
+    schema: z
+      .object({
+        user_id: userId,
+        limit: intIn(1, 100)
+          .default(20)
+          .describe("How many messages to fetch per call (1–100). Default 20."),
+        before: beforeCursor.optional(),
+        after: afterCursor.optional(),
+        around: aroundCursor
+          .describe(
+            "Return messages centered on this message ID (snowflake): Discord splits `limit` either side of it, and an even `limit` puts the extra message on the newer side.",
+          )
+          .optional(),
+        since: sinceInstant.optional(),
+      })
+      .refine(hasSingleCursor, SINGLE_CURSOR_MESSAGE),
     outputSchema: z.object({
       messages: z.array(
         z.object({
@@ -232,10 +251,17 @@ const tools = [
         }),
       ),
     }),
-    handle: async ({ user_id, limit }) => {
+    handle: async ({ user_id, limit, before, after, around, since }) => {
       const user = await fetchDmUser(user_id);
       const dm = await user.createDM();
-      const messages = await dm.messages.fetch({ limit, cache: false });
+      const resolvedAfter = after ?? (since === undefined ? undefined : cursorForInstant(since));
+      const messages = await dm.messages.fetch({
+        limit,
+        cache: false,
+        before,
+        after: resolvedAfter,
+        around,
+      });
       const result = [...messages.values()]
         .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
         .map((m) => ({

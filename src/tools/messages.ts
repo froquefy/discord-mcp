@@ -32,18 +32,19 @@ const messageId = snowflake.describe("ID of the message.");
 /**
  * History paging cursors. Discord's `GET /channels/{id}/messages` accepts at most
  * one of `before` / `after` / `around` per request, so tools exposing them reject
- * combinations at parse time instead of letting the API answer 400.
+ * combinations at parse time instead of letting the API answer 400. Exported for
+ * the DM history tool, which pages the same endpoint.
  */
-const beforeCursor = snowflake.describe(
+export const beforeCursor = snowflake.describe(
   "Return only messages older than this message ID (snowflake). Page backwards through history by passing the id of the oldest message from the previous call.",
 );
-const afterCursor = snowflake.describe(
+export const afterCursor = snowflake.describe(
   "Return only messages newer than this message ID (snowflake). Page forwards by passing the id of the newest message from the previous call.",
 );
-const aroundCursor = snowflake.describe(
+export const aroundCursor = snowflake.describe(
   "Return messages centered on this message ID (snowflake): Discord splits `limit` either side of it, and an even `limit` puts the extra message on the newer side. Use it to read outward from a known message, such as a discord_search_guild_messages hit.",
 );
-const sinceInstant = z
+export const sinceInstant = z
   .union([z.iso.date(), z.iso.datetime({ offset: true })], {
     error:
       "Must be an ISO 8601 date (2026-08-01) or a date-time with an explicit offset (2026-08-01T09:00:00Z).",
@@ -52,7 +53,7 @@ const sinceInstant = z
     'Return only messages posted after this instant, as an ISO 8601 date or a date-time with an explicit offset (e.g. "2026-08-01" or "2026-08-01T09:00:00Z"). Convenience form of `after`: the call yields the oldest `limit` messages after that instant, so page forwards with `after` set to the newest id received.',
   );
 
-function hasSingleCursor(args: {
+export function hasSingleCursor(args: {
   before?: string;
   after?: string;
   around?: string;
@@ -64,6 +65,10 @@ function hasSingleCursor(args: {
   );
 }
 
+/** The {@link hasSingleCursor} refinement message. */
+export const SINGLE_CURSOR_MESSAGE =
+  "Pass at most one of before, after, around, or since: Discord treats before/after/around as mutually exclusive, and since is a form of after.";
+
 /**
  * Converts an ISO 8601 instant into the snowflake an `after` cursor expects.
  * Snowflakes embed a millisecond timestamp, so a synthetic id marks that instant
@@ -73,7 +78,7 @@ function hasSingleCursor(args: {
  * date or an offset-bearing date-time, both of which `Date.parse` reads as UTC or
  * the given offset, so the result does not depend on the server's timezone.
  */
-function cursorForInstant(iso: string): string {
+export function cursorForInstant(iso: string): string {
   const timestamp = Math.min(Math.max(Date.parse(iso), Number(SnowflakeUtil.epoch)), Date.now());
   return SnowflakeUtil.generate({ timestamp }).toString();
 }
@@ -174,10 +179,7 @@ const tools = [
         around: aroundCursor.optional(),
         since: sinceInstant.optional(),
       })
-      .refine(
-        hasSingleCursor,
-        "Pass at most one of before, after, around, or since: Discord treats before/after/around as mutually exclusive, and since is a form of after.",
-      ),
+      .refine(hasSingleCursor, SINGLE_CURSOR_MESSAGE),
     outputSchema: z.object({
       messages: z.array(messageSummary.extend({ attachments: z.number(), pinned: z.boolean() })),
     }),

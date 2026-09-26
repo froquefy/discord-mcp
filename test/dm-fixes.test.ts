@@ -1,6 +1,7 @@
 import { test, mock, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { DiscordAPIError } from "discord.js";
+import { ZodError } from "zod";
+import { Collection, DiscordAPIError, SnowflakeUtil } from "discord.js";
 import { discord } from "../src/client.js";
 import dm from "../src/tools/dm.js";
 
@@ -137,4 +138,74 @@ test("every DM tool enforces the allow-list", async () => {
     );
   }
   assert.equal(fetches.mock.callCount(), 0);
+});
+
+// ─── discord_read_dms paging ─────────────────────────────────────────────────
+
+const OLDEST = "444444444444444444";
+
+/** Stubs the DM channel and records the options every history fetch receives. */
+function captureDmFetches(): Record<string, unknown>[] {
+  const calls: Record<string, unknown>[] = [];
+  const channel = {
+    messages: {
+      fetch: async (options: Record<string, unknown>) => {
+        calls.push(options);
+        return new Collection();
+      },
+    },
+  };
+  mock.method(
+    discord.users,
+    "fetch",
+    async () => ({ id: USER, username: "bob", createDM: async () => channel }) as never,
+  );
+  return calls;
+}
+
+const readDms = (args: Record<string, unknown>) =>
+  dm.handlers.get("discord_read_dms")!({ user_id: USER, ...args });
+
+test("read_dms sends no cursor by default and passes each cursor through", async () => {
+  const calls = captureDmFetches();
+  await readDms({});
+  await readDms({ before: OLDEST, limit: 100 });
+  await readDms({ after: OLDEST });
+  await readDms({ around: OLDEST });
+  assert.deepEqual(
+    calls.map((c) => [c.before, c.after, c.around]),
+    [
+      [undefined, undefined, undefined],
+      [OLDEST, undefined, undefined],
+      [undefined, OLDEST, undefined],
+      [undefined, undefined, OLDEST],
+    ],
+  );
+  assert.equal(calls[1].limit, 100);
+  assert.ok(
+    calls.every((c) => c.cache === false),
+    "DM history must not fill the cache",
+  );
+});
+
+test("read_dms converts since into an after snowflake", async () => {
+  const calls = captureDmFetches();
+  await readDms({ since: "2026-08-01T00:00:00Z" });
+  assert.equal(
+    new Date(Number(SnowflakeUtil.timestampFrom(calls[0].after as string))).toISOString(),
+    "2026-08-01T00:00:00.000Z",
+  );
+});
+
+test("read_dms rejects more than one cursor before any API call", async () => {
+  const calls = captureDmFetches();
+  await assert.rejects(
+    () => readDms({ before: OLDEST, since: "2026-08-01" }),
+    (error: unknown) => {
+      assert.ok(error instanceof ZodError);
+      assert.match(error.issues.map((i) => i.message).join(" "), /at most one/i);
+      return true;
+    },
+  );
+  assert.equal(calls.length, 0);
 });
