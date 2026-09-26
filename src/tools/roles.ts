@@ -1,4 +1,4 @@
-import { ColorResolvable, Role, Guild } from "discord.js";
+import { ColorResolvable, Role, Guild, GuildMember, PermissionFlagsBits } from "discord.js";
 import { z } from "zod";
 import {
   discord,
@@ -7,6 +7,7 @@ import {
   parsePermissionNames,
 } from "../client.js";
 import { defineTool, defineModule, snowflake, guildId, structured, httpUrl } from "./define.js";
+import { botMember, fetchMember, listMembers } from "./members.js";
 
 const roleId = snowflake.describe("ID (snowflake) of the role to edit.");
 
@@ -19,6 +20,8 @@ const roleSummary = z.object({
   permissions: z.array(z.string()),
   hoist: z.boolean(),
   mentionable: z.boolean(),
+  managed: z.boolean(),
+  editable: z.boolean(),
 });
 
 const roleMember = z.object({
@@ -34,12 +37,39 @@ async function fetchRole(guild: Guild, rawId: string): Promise<Role> {
   return role;
 }
 
+/**
+ * Explains why the bot cannot edit, assign or remove `role`, or returns null when it
+ * can. The same rule as discord.js's `role.editable` (not managed, bot has Manage
+ * Roles, role strictly below the bot's highest role), plus the bot-owns-the-server case.
+ */
+function roleBlocker(guild: Guild, me: GuildMember, role: Role): string | null {
+  if (role.id === guild.id)
+    return "@everyone is held by every member implicitly and cannot be assigned or removed.";
+  if (role.managed)
+    return "it is managed by an integration (a bot's own role, the Server Booster role, or a linked/subscription role), so only Discord can assign or remove it.";
+  if (!me.permissions.has(PermissionFlagsBits.ManageRoles))
+    return "the bot lacks the Manage Roles permission.";
+  if (me.id !== guild.ownerId && me.roles.highest.position <= role.position)
+    return `it is not below the bot's highest role "${me.roles.highest.name}". Move the bot's role above it in Server Settings > Roles.`;
+  return null;
+}
+
+/** Throws a specific error when the bot cannot assign/remove `role`, instead of an opaque 50013. */
+async function assertCanManageRole(
+  guild: Guild,
+  role: Role,
+  action: "assign" | "remove",
+): Promise<void> {
+  const blocker = roleBlocker(guild, await botMember(guild), role);
+  if (blocker) throw new Error(`Cannot ${action} role "${role.name}" (${role.id}): ${blocker}`);
+}
+
 /** Tool definitions for creating, editing, deleting, and assigning roles. */
 const tools = [
   defineTool({
     name: "discord_list_roles",
     description:
-      "List all roles in a server (excluding @everyone), highest-first, with color, position, member count, and permissions. Read-only. Returns { roles: [...] }. Use discord_get_role_members to see who holds a given role.",
+      "List all roles in a server (excluding @everyone), highest-first, with color, position (higher ranks higher), member count, and permissions. `permissions` is each role's own permission set as stored (an Administrator role lists \"Administrator\", not every flag), safe to edit and pass back to discord_edit_role. `managed` marks integration roles (bot, booster, subscription) that nobody can assign by hand; `editable` is true when the bot can edit, assign and remove the role (not managed, and below the bot's highest role). Read-only. Returns { roles: [...] }. Use discord_get_role_members to see who holds a given role.",
     annotations: { title: "List roles", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       guild_id: guildId,
@@ -49,8 +79,9 @@ const tools = [
       const guild = await discord.guilds.fetch(guild_id);
       const roles = await guild.roles.fetch();
       const counts = await guild.roles.fetchMemberCounts();
+      const me = await botMember(guild);
       const result = [...roles.values()]
-        .filter((r) => r.name !== "@everyone")
+        .filter((r) => r.id !== guild.id)
         .sort((a, b) => b.position - a.position)
         .map((r) => ({
           id: r.id,
@@ -61,6 +92,8 @@ const tools = [
           permissions: serializePermissions(r.permissions),
           hoist: r.hoist,
           mentionable: r.mentionable,
+          managed: r.managed,
+          editable: roleBlocker(guild, me, r) === null,
         }));
       return structured({ roles: result });
     },
@@ -114,7 +147,7 @@ const tools = [
   defineTool({
     name: "discord_edit_role",
     description:
-      "Update an existing role's name, color, permissions, hoist, or mentionable flag. Only provided fields change; passing permissions REPLACES the role's full permission set. Requires the Manage Roles permission, and the role must be below the bot's highest role.",
+      "Update an existing role's name, color, permissions, hoist, or mentionable flag. Only provided fields change; passing permissions REPLACES the role's full permission set (read it first with discord_list_roles). Passing color sets a single solid color and clears any gradient or holographic secondary/tertiary colors. Requires the Manage Roles permission, and the role must be below the bot's highest role.",
     annotations: {
       title: "Edit role",
       readOnlyHint: false,
@@ -130,7 +163,9 @@ const tools = [
         .string()
         .regex(/^#[0-9A-Fa-f]{6}$/, "Hex color like '#FF5733'.")
         .optional()
-        .describe("New role color as a hex string, e.g. '#FF5733'."),
+        .describe(
+          "New role color as a hex string, e.g. '#FF5733'. Replaces any gradient/holographic colors with this one solid color.",
+        ),
       hoist: z
         .boolean()
         .optional()
@@ -146,15 +181,18 @@ const tools = [
     handle: async ({ guild_id, role_id, name, color, hoist, mentionable, permissions }) => {
       const guild = await discord.guilds.fetch(guild_id);
       const role = await fetchRole(guild, role_id);
+      const previousName = role.name;
       const perms = permissions === undefined ? undefined : parsePermissionNames(permissions);
-      await role.edit({
+      // edit() resolves to an updated copy; `role` itself still holds the old values.
+      const updated = await role.edit({
         name,
         color: color as ColorResolvable | undefined,
         hoist,
         mentionable,
         permissions: perms !== undefined ? deserializePermissions(perms) : undefined,
       });
-      return { content: [{ type: "text", text: `✅ Role "${role.name}" updated.` }] };
+      const renamed = updated.name !== previousName ? ` (renamed from "${previousName}")` : "";
+      return { content: [{ type: "text", text: `✅ Role "${updated.name}" updated${renamed}.` }] };
     },
   }),
   defineTool({
@@ -183,7 +221,7 @@ const tools = [
   defineTool({
     name: "discord_add_role",
     description:
-      "Assign an existing role to a member. Requires the Manage Roles permission, and the role must be below the bot's highest role. Idempotent: assigning a role the member already has has no effect. Use discord_remove_role to undo.",
+      "Assign an existing role to a member. Requires the Manage Roles permission, and the role must be below the bot's highest role; managed integration roles (bot, booster, subscription) and @everyone cannot be assigned. These are checked first and reported with the specific reason. Idempotent: assigning a role the member already has has no effect. Use discord_remove_role to undo.",
     annotations: {
       title: "Add role to member",
       readOnlyHint: false,
@@ -199,15 +237,19 @@ const tools = [
     }),
     handle: async ({ guild_id, user_id, role_id, reason }) => {
       const guild = await discord.guilds.fetch(guild_id);
-      const member = await guild.members.fetch(user_id);
-      await member.roles.add(role_id, reason);
-      return { content: [{ type: "text", text: `✅ Role added to ${member.user.tag}.` }] };
+      const member = await fetchMember(guild, user_id);
+      const role = await fetchRole(guild, role_id);
+      await assertCanManageRole(guild, role, "assign");
+      await member.roles.add(role.id, reason);
+      return {
+        content: [{ type: "text", text: `✅ Role "${role.name}" added to ${member.user.tag}.` }],
+      };
     },
   }),
   defineTool({
     name: "discord_remove_role",
     description:
-      "Remove a role from a member. Requires the Manage Roles permission, and the role must be below the bot's highest role. Idempotent: removing a role the member doesn't have has no effect. Reverses discord_add_role.",
+      "Remove a role from a member. Requires the Manage Roles permission, and the role must be below the bot's highest role; managed integration roles (bot, booster, subscription) and @everyone cannot be removed. These are checked first and reported with the specific reason. Idempotent: removing a role the member doesn't have has no effect. Reverses discord_add_role.",
     annotations: {
       title: "Remove role from member",
       readOnlyHint: false,
@@ -225,15 +267,21 @@ const tools = [
     }),
     handle: async ({ guild_id, user_id, role_id, reason }) => {
       const guild = await discord.guilds.fetch(guild_id);
-      const member = await guild.members.fetch(user_id);
-      await member.roles.remove(role_id, reason);
-      return { content: [{ type: "text", text: `✅ Role removed from ${member.user.tag}.` }] };
+      const member = await fetchMember(guild, user_id);
+      const role = await fetchRole(guild, role_id);
+      await assertCanManageRole(guild, role, "remove");
+      await member.roles.remove(role.id, reason);
+      return {
+        content: [
+          { type: "text", text: `✅ Role "${role.name}" removed from ${member.user.tag}.` },
+        ],
+      };
     },
   }),
   defineTool({
     name: "discord_get_role_members",
     description:
-      "List members who currently hold a specific role, scanning up to 20,000 members. Returns { members: [...], truncated }; check `truncated` on very large servers. Read-only. Use discord_list_roles to discover role IDs first.",
+      "List members who currently hold a specific role, scanning up to 20,000 members. Returns { members: [...], truncated }; check `truncated` on very large servers. Requires the bot's Server Members privileged intent to be enabled in the Discord Developer Portal. Read-only. Use discord_list_roles to discover role IDs first.",
     annotations: { title: "Get role members", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       guild_id: guildId,
@@ -254,7 +302,7 @@ const tools = [
       let truncated = true;
       const members: { id: string; username: string; nickname: string | null }[] = [];
       for (let i = 0; i < MAX_PAGES; i++) {
-        const page = await guild.members.list({ limit: 1000, after });
+        const page = await listMembers(guild, { limit: 1000, after });
         for (const m of page.values()) {
           if (m.roles.cache.has(role.id))
             members.push({ id: m.id, username: m.user.tag, nickname: m.nickname });
@@ -277,7 +325,7 @@ const tools = [
   defineTool({
     name: "discord_set_role_position",
     description:
-      "Move a role up or down in the server's role hierarchy, which determines permission precedence and member-list ordering. Higher position = higher in the list. Requires the Manage Roles permission, and the target position must be below the bot's highest role.",
+      "Move a role up or down in the server's role hierarchy, which determines permission precedence and member-list ordering. Higher position = higher in the list. Requires the Manage Roles permission; both the role and its new position must be below the bot's highest role (checked first, with the highest allowed position reported). @everyone cannot be moved.",
     annotations: {
       title: "Set role position",
       readOnlyHint: false,
@@ -297,12 +345,34 @@ const tools = [
     }),
     handle: async ({ guild_id, role_id, position }) => {
       const guild = await discord.guilds.fetch(guild_id);
+      // Fresh positions: both the hierarchy check and discord.js's reorder read the cache.
+      await guild.roles.fetch();
       const role = await fetchRole(guild, role_id);
+      if (role.id === guild.id)
+        throw new Error("@everyone always sits at position 0 and cannot be moved.");
       const maxPosition = guild.roles.cache.size - 1;
       if (position > maxPosition)
         throw new Error(
           `position ${position} is out of range; this server's highest role position is ${maxPosition}.`,
         );
+      // discord.js renumbers every role, so a move that touches the bot's own rank or
+      // anything above it fails with an opaque 50013; name the limit up front instead.
+      const me = await botMember(guild);
+      if (!me.permissions.has(PermissionFlagsBits.ManageRoles))
+        throw new Error(
+          `Cannot move role "${role.name}": the bot lacks the Manage Roles permission.`,
+        );
+      if (me.id !== guild.ownerId) {
+        const top = me.roles.highest;
+        if (role.position >= top.position)
+          throw new Error(
+            `Cannot move role "${role.name}" (position ${role.position}): it is not below the bot's highest role "${top.name}" (position ${top.position}), and the bot can only move roles beneath its own.`,
+          );
+        if (position >= top.position)
+          throw new Error(
+            `Cannot move role "${role.name}" to position ${position}: that is at or above the bot's highest role "${top.name}" (position ${top.position}). The highest position the bot can give it is ${top.position - 1}.`,
+          );
+      }
       await role.setPosition(position);
       return {
         content: [{ type: "text", text: `✅ Role "${role.name}" moved to position ${position}.` }],
