@@ -1,12 +1,23 @@
-import { WebhookClient } from "discord.js";
+import { WebhookClient, type WebhookClientData } from "discord.js";
 import { z } from "zod";
-import { discord, fetchChannelChecked, assertAllowedGuild, allowListActive } from "../client.js";
+import {
+  discord,
+  fetchChannelChecked,
+  assertAllowedGuild,
+  allowListActive,
+  allowedMentions,
+} from "../client.js";
 import { buildEmbed, embedArraySchema } from "../embeds.js";
 import { defineTool, defineModule, snowflake, guildId, httpUrl, structured } from "./define.js";
 
 const webhookId = snowflake.describe("ID (snowflake) of the webhook.");
 const webhookToken = z.string().describe("Secret token of the webhook.");
 const messageId = snowflake.describe("ID of the webhook message.");
+
+/** A token-authenticated webhook client that honours the server's mention policy. */
+function webhookClient(data: WebhookClientData): WebhookClient {
+  return new WebhookClient(data, { allowedMentions });
+}
 
 const webhookSummary = z.object({
   id: z.string(),
@@ -93,7 +104,7 @@ const tools = [
           );
         assertAllowedGuild(guildOfWebhook);
       }
-      const client = new WebhookClient({ id: webhook_id, token: webhook_token });
+      const client = webhookClient({ id: webhook_id, token: webhook_token });
       try {
         const sendOptions: Record<string, unknown> = {};
         if (content) sendOptions.content = content;
@@ -255,7 +266,7 @@ const tools = [
           );
         assertAllowedGuild(guildOfWebhook);
       }
-      const client = new WebhookClient({ id: webhook_id, token: webhook_token });
+      const client = webhookClient({ id: webhook_id, token: webhook_token });
       try {
         const editOptions: Record<string, unknown> = {};
         if (content !== undefined) editOptions.content = content;
@@ -294,7 +305,7 @@ const tools = [
           );
         assertAllowedGuild(guildOfWebhook);
       }
-      const client = new WebhookClient({ id: webhook_id, token: webhook_token });
+      const client = webhookClient({ id: webhook_id, token: webhook_token });
       try {
         await client.deleteMessage(message_id);
         return { content: [{ type: "text", text: `✅ Webhook message ${message_id} deleted.` }] };
@@ -330,7 +341,7 @@ const tools = [
           );
         assertAllowedGuild(guildOfWebhook);
       }
-      const client = new WebhookClient({ id: webhook_id, token: webhook_token });
+      const client = webhookClient({ id: webhook_id, token: webhook_token });
       try {
         const msg = await client.fetchMessage(message_id);
         return structured({

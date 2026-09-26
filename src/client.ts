@@ -5,6 +5,7 @@ import {
   GatewayIntentBits,
   GuildChannel,
   Options,
+  type MessageMentionOptions,
   PermissionsBitField,
   type GuildTextBasedChannel,
 } from "discord.js";
@@ -23,19 +24,35 @@ const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const LOGIN_TIMEOUT_MS = 30_000;
 
 /**
- * Reads a boolean env flag, defaulting to `true`. Set to false/0/no/off to disable.
- * Used to opt out of the two privileged intents when they are not enabled in the
- * Discord Developer Portal (otherwise the gateway closes with code 4014 on connect).
+ * Reads a boolean env flag. Unset means `fallback`; false/0/no/off disables, anything
+ * else enables. Used to opt out of the two privileged intents when they are not enabled
+ * in the Discord Developer Portal (otherwise the gateway closes with code 4014 on connect).
  */
-function envEnabled(name: string): boolean {
+function envEnabled(name: string, fallback = true): boolean {
   const value = process.env[name];
-  return value === undefined || !/^(false|0|no|off)$/i.test(value.trim());
+  if (value === undefined || value.trim() === "") return fallback;
+  return !/^(false|0|no|off)$/i.test(value.trim());
 }
 
 const messageContentEnabled = envEnabled("DISCORD_MESSAGE_CONTENT");
-const guildMembersEnabled = envEnabled("DISCORD_GUILD_MEMBERS");
+export const guildMembersEnabled = envEnabled("DISCORD_GUILD_MEMBERS");
+
+/**
+ * Mentions a message sent by this server may ping. @everyone and @here stay inert
+ * unless the operator opts in with DISCORD_ALLOW_MASS_MENTIONS, so text relayed from
+ * other users (or a prompt injection) cannot ping a whole server. An env var, not a
+ * tool argument: the model must not be able to lift the restriction itself.
+ * Applied to the bot client and to every WebhookClient.
+ */
+export const allowedMentions: MessageMentionOptions = envEnabled(
+  "DISCORD_ALLOW_MASS_MENTIONS",
+  false,
+)
+  ? { parse: ["users", "roles", "everyone"], repliedUser: true }
+  : { parse: ["users", "roles"], repliedUser: true };
 
 export const discord = new Client({
+  allowedMentions,
   // No GuildMessages: nothing consumes MessageCreate, yet it caches every message plus
   // its author. GuildMembers must stay: GUILD_MEMBER_REMOVE is the only eviction event.
   intents: [
