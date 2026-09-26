@@ -6,7 +6,7 @@ import {
   type GuildScheduledEventEditOptions,
 } from "discord.js";
 import { z } from "zod";
-import { discord } from "../client.js";
+import { discord, getGuildChannel } from "../client.js";
 import { MAX_FETCH_LIMIT, DEFAULTS } from "../constants.js";
 import {
   defineTool,
@@ -117,7 +117,12 @@ const tools = [
     outputSchema: eventSummary,
     handle: async ({ guild_id, event_id }) => {
       const guild = await discord.guilds.fetch(guild_id);
-      const event = await guild.scheduledEvents.fetch(event_id);
+      // The cached copy (from GUILD_CREATE and gateway updates) never carries user_count.
+      const event = await guild.scheduledEvents.fetch({
+        guildScheduledEvent: event_id,
+        withUserCount: true,
+        force: true,
+      });
       return structured(serializeEvent(event));
     },
   }),
@@ -390,6 +395,13 @@ const tools = [
         throw new Error(
           "channel_id is only honored for EXTERNAL events; VOICE/STAGE invites always point at the event's own channel; omit channel_id.",
         );
+      // POST /channels/{id}/invites carries no guild, so a foreign channel would mint
+      // an invite into a guild outside the allow-list; pin it to the event's guild.
+      if (channel_id) {
+        const channel = await getGuildChannel(channel_id);
+        if (channel.guildId !== guild_id)
+          throw new Error(`Channel ${channel_id} does not belong to guild ${guild_id}.`);
+      }
       const url = await event.createInviteURL({
         channel: channel_id,
         maxAge: max_age,
