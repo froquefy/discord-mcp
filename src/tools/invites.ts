@@ -17,10 +17,12 @@ const inviteSummary = z.object({
       username: z.string(),
     })
     .nullable(),
-  uses: z.number(),
-  max_uses: z.number(),
-  max_age: z.number(),
-  temporary: z.boolean(),
+  // null = not returned by the endpoint (GET /invites/{code} omits invite metadata),
+  // so an unknown counter never reads as 0 = "unlimited" / "never expires".
+  uses: z.number().nullable(),
+  max_uses: z.number().nullable(),
+  max_age: z.number().nullable(),
+  temporary: z.boolean().nullable(),
   created_at: z.string().nullable(),
   expires_at: z.string().nullable(),
 });
@@ -34,10 +36,10 @@ function serializeInvite(invite: import("discord.js").Invite) {
     channel_id: invite.channelId ?? null,
     channel_name: invite.channel?.name ?? null,
     inviter: invite.inviter ? { id: invite.inviter.id, username: invite.inviter.username } : null,
-    uses: invite.uses ?? 0,
-    max_uses: invite.maxUses ?? 0,
-    max_age: invite.maxAge ?? 0,
-    temporary: invite.temporary ?? false,
+    uses: invite.uses ?? null,
+    max_uses: invite.maxUses ?? null,
+    max_age: invite.maxAge ?? null,
+    temporary: invite.temporary ?? null,
     created_at: invite.createdAt?.toISOString() ?? null,
     expires_at: invite.expiresAt?.toISOString() ?? null,
   };
@@ -66,7 +68,7 @@ const tools = [
   defineTool({
     name: "discord_get_invite",
     description:
-      "Look up a single invite by its code: target server and channel, inviter, and expiry. Works for any public invite, but this endpoint never returns usage counters (uses/max_uses/max_age read 0); use discord_list_invites or discord_list_channel_invites for real counters. Read-only. Returns a JSON object.",
+      "Look up a single invite by its code: target server and channel, inviter, and expiry (expires_at null means it never expires). Works for any public invite, but this endpoint never returns the invite's metadata, so uses, max_uses, max_age, temporary and created_at are null (unknown, not zero or unlimited); use discord_list_invites or discord_list_channel_invites for real counters. Read-only. Returns a JSON object.",
     annotations: { title: "Get invite", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       invite_code: z
