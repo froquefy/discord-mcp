@@ -7,6 +7,7 @@ import {
   Message,
   MessageReaction,
   MessageType,
+  type APIMessage,
   type MessagePin,
   type RESTGetAPIGuildMessagesSearchResult,
   Routes,
@@ -83,11 +84,70 @@ export function cursorForInstant(iso: string): string {
   return SnowflakeUtil.generate({ timestamp }).toString();
 }
 
+/**
+ * A forward's copy of the original message. Discord keeps it in `message_snapshots`
+ * and leaves the forwarding message's own content empty, so without it a forward
+ * reads as a blank message.
+ */
+const forwardedSummary = z.object({
+  content: z.string(),
+  attachments: z.number(),
+  timestamp: z.string(),
+  channel_id: z.string(),
+  message_id: z.string().nullable(),
+});
+
+/**
+ * Optional message-summary fields that say what a message points at: the message it
+ * replies to, or the snapshot it forwards. Exported for the DM history tool.
+ */
+export const referenceShape = {
+  reply_to: z.string().optional(),
+  forwarded: forwardedSummary.optional(),
+};
+
+type ReferenceFields = { reply_to?: string; forwarded?: z.infer<typeof forwardedSummary> };
+
+/** Reads {@link referenceShape} from a discord.js message; keys are omitted when absent. */
+export function referenceFields(m: Message): ReferenceFields {
+  const fields: ReferenceFields = {};
+  if (m.type === MessageType.Reply && m.reference?.messageId)
+    fields.reply_to = m.reference.messageId;
+  const snapshot = m.messageSnapshots.first();
+  if (snapshot && m.reference)
+    fields.forwarded = {
+      content: snapshot.content,
+      attachments: snapshot.attachments.size,
+      timestamp: new Date(snapshot.createdTimestamp).toISOString(),
+      channel_id: m.reference.channelId,
+      message_id: m.reference.messageId ?? null,
+    };
+  return fields;
+}
+
+/** Reads {@link referenceShape} from a raw API message (search results). */
+function rawReferenceFields(m: APIMessage): ReferenceFields {
+  const fields: ReferenceFields = {};
+  const ref = m.message_reference;
+  if (m.type === MessageType.Reply && ref?.message_id) fields.reply_to = ref.message_id;
+  const snapshot = m.message_snapshots?.[0]?.message;
+  if (snapshot && ref)
+    fields.forwarded = {
+      content: snapshot.content,
+      attachments: snapshot.attachments.length,
+      timestamp: snapshot.timestamp,
+      channel_id: ref.channel_id,
+      message_id: ref.message_id ?? null,
+    };
+  return fields;
+}
+
 const messageSummary = z.object({
   id: z.string(),
   author: z.string(),
   content: z.string(),
   timestamp: z.string(),
+  ...referenceShape,
 });
 
 const attachmentSummary = z.object({
@@ -166,7 +226,7 @@ const tools = [
   defineTool({
     name: "discord_read_messages",
     description:
-      "Read messages from a text channel or thread, oldest-to-newest. Page backwards by re-calling with before set to the id of the oldest message you received, which walks a channel past the 100-message per-call cap. Requires the View Channel and Read Message History permissions. Returns { messages: [...] } with id, author, content, timestamp, attachment count, pinned flag. Use discord_search_messages to filter by keyword, or discord_fetch_pinned_messages for pinned messages only.",
+      "Read messages from a text channel or thread, oldest-to-newest. Page backwards by re-calling with before set to the id of the oldest message you received, which walks a channel past the 100-message per-call cap. Requires the View Channel and Read Message History permissions. Returns { messages: [...] } with id, author, content, timestamp, attachment count, pinned flag, plus reply_to (the replied-to message id) on replies and forwarded (the original's content, attachment count, timestamp, channel and message ids) on forwards, whose own content is empty. Use discord_search_messages to filter by keyword, or discord_fetch_pinned_messages for pinned messages only.",
     annotations: { title: "Read messages", readOnlyHint: true, openWorldHint: true },
     schema: z
       .object({
@@ -202,6 +262,7 @@ const tools = [
           timestamp: m.createdAt.toISOString(),
           attachments: m.attachments.size,
           pinned: m.pinned,
+          ...referenceFields(m),
         }));
       return structured({ messages: result });
     },
@@ -631,11 +692,15 @@ const tools = [
   defineTool({
     name: "discord_search_messages",
     description:
-      "Keyword search over a channel's recent messages using case-insensitive substring matching. Scans only up to the last 100 messages; it does not search full history. Returns { matches: [...] } with id, author, content, timestamp. Use discord_read_messages to fetch recent messages without filtering.",
+      "Keyword search over a channel's recent messages using case-insensitive substring matching on the content, or on a forwarded message's content. Scans only up to the last 100 messages; it does not search full history. Returns { matches: [...] } with id, author, content, timestamp, and reply_to / forwarded as in discord_read_messages. Use discord_read_messages to fetch recent messages without filtering.",
     annotations: { title: "Search messages", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       channel_id: snowflake.describe("ID (snowflake) of the channel or thread to search."),
-      keyword: z.string().describe("Case-insensitive substring to match within message content."),
+      keyword: z
+        .string()
+        .describe(
+          "Case-insensitive substring to match within message content (or the content a message forwards).",
+        ),
       limit: intIn(1, MAX_FETCH_LIMIT)
         .default(MAX_FETCH_LIMIT)
         .describe("Max number of recent messages to scan (1–100). Default 100."),
@@ -646,13 +711,18 @@ const tools = [
       const messages = await channel.messages.fetch({ limit, cache: false });
       const needle = keyword.toLowerCase();
       const matches = [...messages.values()]
-        .filter((m) => m.content.toLowerCase().includes(needle))
+        .filter((m) =>
+          [m.content, ...m.messageSnapshots.map((s) => s.content)].some((text) =>
+            text.toLowerCase().includes(needle),
+          ),
+        )
         .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
         .map((m) => ({
           id: m.id,
           author: m.author.tag,
           content: m.content,
           timestamp: m.createdAt.toISOString(),
+          ...referenceFields(m),
         }));
       return structured({ matches });
     },
@@ -660,7 +730,7 @@ const tools = [
   defineTool({
     name: "discord_search_guild_messages",
     description:
-      "Search a server's messages with Discord's native search index, across every channel and thread the bot can read. Age-restricted (NSFW) channels are excluded unless include_nsfw is true. Filter by text, channel, author, content type (has: link, embed, file, image, video, sound, sticker, poll, snapshot for forwards, or a '-' negation) and message-ID range (min_id/max_id); results are sorted by time (sort_order). Page with offset: re-call with offset + limit while it stays below total_results. Returns { total_results, matches: [...] } with id, author, content, timestamp, channel_id, channel_name. Requires the Read Message History permission. Use discord_search_messages for a quick scan of one channel's recent messages.",
+      "Search a server's messages with Discord's native search index, across every channel and thread the bot can read. Age-restricted (NSFW) channels are excluded unless include_nsfw is true. Filter by text, channel, author, content type (has: link, embed, file, image, video, sound, sticker, poll, snapshot for forwards, or a '-' negation) and message-ID range (min_id/max_id); results are sorted by time (sort_order). Page with offset: re-call with offset + limit while it stays below total_results. Returns { total_results, matches: [...] } with id, author, content, timestamp, channel_id, channel_name, and reply_to / forwarded as in discord_read_messages. Requires the Read Message History permission. Use discord_search_messages for a quick scan of one channel's recent messages.",
     annotations: { title: "Search guild messages", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       guild_id: guildId,
@@ -749,6 +819,7 @@ const tools = [
         channel_id: m.channel_id,
         channel_name:
           names.get(m.channel_id) ?? guild.channels.cache.get(m.channel_id)?.name ?? "unknown",
+        ...rawReferenceFields(m),
       }));
 
       return structured({ total_results: data.total_results, matches });
@@ -946,7 +1017,7 @@ const tools = [
   defineTool({
     name: "discord_fetch_pinned_messages",
     description:
-      "List all pinned messages in a channel, most recently pinned first, following Discord's 50-per-request pin pages (up to 1000 pins). Returns { messages: [...] } with id, author, content, timestamp, pinnedAt. Read-only. Use discord_pin_message to change which messages are pinned.",
+      "List all pinned messages in a channel, most recently pinned first, following Discord's 50-per-request pin pages (up to 1000 pins). Returns { messages: [...] } with id, author, content, timestamp, pinnedAt, and reply_to / forwarded as in discord_read_messages. Read-only. Use discord_pin_message to change which messages are pinned.",
     annotations: { title: "Fetch pinned messages", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       channel_id: snowflake.describe("ID (snowflake) of the channel or thread to list pins from."),
@@ -976,6 +1047,7 @@ const tools = [
         content: m.content,
         timestamp: m.createdAt.toISOString(),
         pinnedAt: pinnedAt.toISOString(),
+        ...referenceFields(m),
       }));
       return structured({ messages: result });
     },

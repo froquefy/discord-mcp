@@ -11,6 +11,8 @@ import {
   hasSingleCursor,
   cursorForInstant,
   SINGLE_CURSOR_MESSAGE,
+  referenceShape,
+  referenceFields,
 } from "./messages.js";
 
 const userId = snowflake.describe(
@@ -222,7 +224,7 @@ const tools = [
   defineTool({
     name: "discord_read_dms",
     description:
-      "Read messages from the bot's DM conversation with a user, oldest-to-newest: the most recent ones by default, or a page of history via one cursor (before, after, around, or since). Page backwards by re-calling with before set to the id of the oldest message received, which walks past the 100-message per-call cap. Returns { messages: [...] } with id, author, content, embed count, timestamp. Read-only.",
+      "Read messages from the bot's DM conversation with a user, oldest-to-newest: the most recent ones by default, or a page of history via one cursor (before, after, around, or since). Page backwards by re-calling with before set to the id of the oldest message received, which walks past the 100-message per-call cap. Returns { messages: [...] } with id, author, content, embed count, timestamp, and reply_to / forwarded as in discord_read_messages. Read-only.",
     annotations: { title: "Read DMs", readOnlyHint: true, openWorldHint: true },
     schema: z
       .object({
@@ -248,6 +250,7 @@ const tools = [
           content: z.string(),
           embeds: z.number(),
           timestamp: z.string(),
+          ...referenceShape,
         }),
       ),
     }),
@@ -270,6 +273,7 @@ const tools = [
           content: m.content,
           embeds: m.embeds.length,
           timestamp: m.createdAt.toISOString(),
+          ...referenceFields(m),
         }));
       return structured({ messages: result });
     },
