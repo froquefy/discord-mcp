@@ -869,7 +869,7 @@ const tools = [
   defineTool({
     name: "discord_get_reactions",
     description:
-      "List the users who reacted to a message with a specific emoji. Returns { reactions: [...] } with id, username, bot flag. Read-only.",
+      "List the users who reacted to a message with a specific emoji, in ascending user-ID order. Page past the 100-per-call cap by re-calling with after set to the last user id received. Returns { reactions: [...] } with id, username, bot flag. Read-only.",
     annotations: { title: "Get reactions", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       channel_id: channelId.describe(
@@ -880,6 +880,11 @@ const tools = [
       limit: intIn(1, MAX_FETCH_LIMIT)
         .default(DEFAULTS.LIMIT)
         .describe("Max users to return (1–100). Default 25."),
+      after: snowflake
+        .optional()
+        .describe(
+          "Return only reactors whose user ID (snowflake) is greater than this one. Pass the last id from the previous call to get the next page.",
+        ),
     }),
     outputSchema: z.object({
       reactions: z.array(
@@ -890,13 +895,13 @@ const tools = [
         }),
       ),
     }),
-    handle: async ({ channel_id, message_id, emoji, limit }) => {
+    handle: async ({ channel_id, message_id, emoji, limit, after }) => {
       const channel = await getTextChannel(channel_id);
       const msg = await channel.messages.fetch({ message: message_id, cache: false });
       const reaction = findReaction(msg, emoji);
       if (!reaction)
         throw new Error(`No reaction found for emoji "${emoji}" on message ${msg.id}.`);
-      const users = await reaction.users.fetch({ limit });
+      const users = await reaction.users.fetch({ limit, after });
       const result = [...users.values()].map((u) => ({
         id: u.id,
         username: u.username,

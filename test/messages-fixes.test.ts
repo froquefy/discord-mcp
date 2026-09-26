@@ -476,3 +476,38 @@ test("edit_embed rejects an index past the end and a merged total over 6000", as
     restore();
   }
 });
+
+// ─── discord_get_reactions ───────────────────────────────────────────────────
+
+test("get_reactions forwards the after cursor to page past 100 reactors", async () => {
+  const fetches: Record<string, unknown>[] = [];
+  const reaction = {
+    users: {
+      fetch: async (options: Record<string, unknown>) => {
+        fetches.push(options);
+        return new Collection([[USER, { id: USER, username: "alice", bot: false }]]);
+      },
+    },
+  };
+  const msg = { id: MESSAGE, reactions: { cache: new Map([["👍", reaction]]) } };
+  stubChannel({ messages: { fetch: async () => msg } });
+  const base = { channel_id: CHANNEL, message_id: MESSAGE, emoji: "👍" };
+
+  await handler("discord_get_reactions")(base);
+  const page = await handler("discord_get_reactions")({
+    ...base,
+    limit: 100,
+    after: "400000000000000000",
+  });
+  assert.deepEqual(fetches, [
+    { limit: 25, after: undefined },
+    { limit: 100, after: "400000000000000000" },
+  ]);
+  assert.deepEqual(page.structuredContent, {
+    reactions: [{ id: USER, username: "alice", bot: false }],
+  });
+  await assert.rejects(
+    () => handler("discord_get_reactions")({ ...base, after: "not-an-id" }),
+    ZodError,
+  );
+});
