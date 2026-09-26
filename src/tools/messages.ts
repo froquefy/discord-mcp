@@ -7,14 +7,22 @@ import {
   Message,
   MessageReaction,
   MessageType,
+  type MessagePin,
   Routes,
   SnowflakeUtil,
   DiscordAPIError,
+  embedLength,
 } from "discord.js";
 import { z } from "zod";
 import { discord, getTextChannel, fetchChannelChecked } from "../client.js";
 import { MAX_FETCH_LIMIT, DEFAULTS, AUTO_ARCHIVE_DURATIONS } from "../constants.js";
-import { buildEmbed, embedFieldsShape, embedArraySchema, refineEmbedTotal } from "../embeds.js";
+import {
+  buildEmbed,
+  embedFieldsShape,
+  embedArraySchema,
+  refineEmbedTotal,
+  EMBED_LIMITS,
+} from "../embeds.js";
 import { defineModule, defineTool, snowflake, guildId, intIn, structured } from "./define.js";
 
 const channelId = snowflake.describe("ID (snowflake) of the channel or thread.");
@@ -109,6 +117,11 @@ function findReaction(msg: Message, emoji: string): MessageReaction | undefined 
  * channel name/icon notices), kept out of bulk-delete payloads and previews alike.
  */
 const UNDELETABLE_TYPES: ReadonlySet<MessageType> = new Set(Constants.UndeletableMessageTypes);
+
+/** Discord's page size for `GET /channels/{id}/messages/pins`. */
+const PINS_PAGE_SIZE = 50;
+/** Upper bound on pin pages walked per call, so a cursor that stops advancing cannot loop forever. */
+const MAX_PIN_PAGES = 20;
 
 /** Mirrors discord.js `User#tag`, which raw API users lack. Both "0" and "0000" mean migrated. */
 function userTag(user: { username: string; discriminator: string }): string {
@@ -292,7 +305,7 @@ const tools = [
   defineTool({
     name: "discord_create_thread",
     description:
-      "Create a thread, either branching from an existing message (pass message_id) or as a standalone thread in a text channel (omit message_id). Standalone creation requires a parent text channel and fails if channel_id is itself a thread. Requires the Create Public Threads permission. Returns the new thread's ID.",
+      "Create a thread, either branching from an existing message (pass message_id) or as a standalone thread (omit message_id). Standalone creation works in text channels (public thread) and announcement channels (announcement thread); it fails if channel_id is itself a thread or any other channel type (use discord_create_forum_post for forum channels). Requires the Create Public Threads permission. Returns the new thread's ID.",
     annotations: {
       title: "Create thread",
       readOnlyHint: false,
@@ -332,16 +345,22 @@ const tools = [
           ],
         };
       }
-      if (!(channel instanceof TextChannel)) {
+      if (channel.isThread()) {
         throw new Error(
-          `Standalone thread creation requires a parent TextChannel; ${channel_id} is itself a thread. Pass a message_id to start a thread from a message instead.`,
+          `Channel ${channel_id} is itself a thread, and threads cannot contain threads. Pass its parent channel${channel.parentId ? ` (${channel.parentId})` : ""} as channel_id instead.`,
         );
       }
-      const thread = await channel.threads.create({
-        name,
-        autoArchiveDuration: duration,
-        type: ChannelType.PublicThread,
-      });
+      if (
+        channel.type !== ChannelType.GuildText &&
+        channel.type !== ChannelType.GuildAnnouncement
+      ) {
+        throw new Error(
+          `Standalone threads can only be created in text or announcement channels; ${channel_id} is a ${ChannelType[channel.type]} channel.`,
+        );
+      }
+      // A text channel gets a public thread; in an announcement channel discord.js
+      // always creates an announcement thread, the only kind Discord allows there.
+      const thread = await channel.threads.create({ name, autoArchiveDuration: duration });
       return {
         content: [{ type: "text", text: `✅ Thread "${thread.name}" created (id: ${thread.id}).` }],
       };
@@ -444,7 +463,7 @@ const tools = [
   defineTool({
     name: "discord_edit_embed",
     description:
-      "Replace the embed on a message previously sent by this bot. Only this bot's messages can be edited. This is a full replace, not a merge: provided fields are applied and omitted fields are dropped from the embed. Returns a confirmation.",
+      "Replace one embed on a message previously sent by this bot, chosen by embed_index (default the first), or append one; the message's other embeds are kept. Only this bot's messages can be edited. The chosen embed is fully replaced, not merged: provided fields are applied and omitted fields are dropped from it. Returns a confirmation.",
     annotations: {
       title: "Edit embed",
       readOnlyHint: false,
@@ -460,18 +479,38 @@ const tools = [
         message_id: messageId.describe(
           "ID of the message to edit. Must be a message authored by this bot (an embed is added if it has none).",
         ),
+        embed_index: intIn(0, 9)
+          .default(0)
+          .describe(
+            "Zero-based position of the embed to replace (0-9). Default 0, the first embed. Pass the message's current embed count to append a new embed instead. The message's other embeds are kept unchanged.",
+          ),
         ...embedFieldsShape,
       })
       .superRefine((args, ctx) => refineEmbedTotal([args], ctx)),
-    handle: async ({ channel_id, message_id, ...embedArgs }) => {
+    handle: async ({ channel_id, message_id, embed_index, ...embedArgs }) => {
       const channel = await getTextChannel(channel_id);
       const msg = await channel.messages.fetch({ message: message_id, cache: false });
       if (msg.author.id !== discord.user?.id)
         throw new Error("Can only edit embeds sent by the bot.");
-      await msg.edit({ embeds: [buildEmbed(embedArgs)] });
+      const embeds = msg.embeds.map((e) => e.toJSON());
+      if (embed_index > embeds.length)
+        throw new Error(
+          `embed_index ${embed_index} is out of range: message ${message_id} has ${embeds.length} embed(s). Use ${embeds.length ? `0-${embeds.length - 1} to replace one, or ` : ""}${embeds.length} to append.`,
+        );
+      embeds[embed_index] = buildEmbed(embedArgs).toJSON();
+      const total = embeds.reduce((sum, e) => sum + embedLength(e), 0);
+      if (total > EMBED_LIMITS.total)
+        throw new Error(
+          `The edited message's embeds would total ${total} characters; Discord allows at most ${EMBED_LIMITS.total} across a message's embeds. Shorten this embed or the others on the message.`,
+        );
+      await msg.edit({ embeds });
+      const action = embed_index === msg.embeds.length ? "added" : "edited";
       return {
         content: [
-          { type: "text", text: `✅ Embed edited on message ${message_id} in #${channel.name}.` },
+          {
+            type: "text",
+            text: `✅ Embed ${embed_index} ${action} on message ${message_id} in #${channel.name}.`,
+          },
         ],
       };
     },
@@ -842,7 +881,7 @@ const tools = [
   defineTool({
     name: "discord_fetch_pinned_messages",
     description:
-      "List all pinned messages in a channel. Returns { messages: [...] } with id, author, content, timestamp, pinnedAt. Read-only. Use discord_pin_message to change which messages are pinned.",
+      "List all pinned messages in a channel, most recently pinned first, following Discord's 50-per-request pin pages (up to 1000 pins). Returns { messages: [...] } with id, author, content, timestamp, pinnedAt. Read-only. Use discord_pin_message to change which messages are pinned.",
     annotations: { title: "Fetch pinned messages", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       channel_id: snowflake.describe("ID (snowflake) of the channel or thread to list pins from."),
@@ -852,8 +891,21 @@ const tools = [
     }),
     handle: async ({ channel_id }) => {
       const channel = await getTextChannel(channel_id);
-      const pinned = await channel.messages.fetchPins();
-      const result = pinned.items.map(({ message: m, pinnedAt }) => ({
+      // The pins endpoint pages at 50, newest pin first: walk back by pin time while it has more.
+      const pins: MessagePin<true>[] = [];
+      let before: Date | undefined;
+      for (let page = 0; page < MAX_PIN_PAGES; page++) {
+        const { items, hasMore } = await channel.messages.fetchPins({
+          before,
+          limit: PINS_PAGE_SIZE,
+          cache: false,
+        });
+        pins.push(...items);
+        const oldest = items.at(-1)?.pinnedAt;
+        if (!hasMore || !oldest || oldest.getTime() === before?.getTime()) break;
+        before = oldest;
+      }
+      const result = pins.map(({ message: m, pinnedAt }) => ({
         id: m.id,
         author: m.author.tag,
         content: m.content,

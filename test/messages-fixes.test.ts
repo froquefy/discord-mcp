@@ -1,7 +1,7 @@
 import { test, mock, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { ZodError } from "zod";
-import { Collection, MessageType } from "discord.js";
+import { ChannelType, Collection, MessageType } from "discord.js";
 import { discord } from "../src/client.js";
 import messages from "../src/tools/messages.js";
 
@@ -183,4 +183,181 @@ test("bulk_delete with nothing deletable reports it and makes no delete call", a
   assert.ok(!result.isError);
   assert.match(textOf(result), /Nothing to delete/);
   assert.equal(bulkCalls.length, 0, "an empty payload must not reach Discord");
+});
+
+// ─── discord_fetch_pinned_messages ───────────────────────────────────────────
+
+function fakePin(n: number, pinnedAt: number) {
+  const id = String(700000000000000000n + BigInt(n));
+  return {
+    message: {
+      id,
+      author: { tag: "user" },
+      content: `pin ${n}`,
+      createdAt: new Date(pinnedAt - 1000),
+      type: MessageType.Default,
+      reference: null,
+      messageSnapshots: new Collection(),
+    },
+    pinnedAt: new Date(pinnedAt),
+  };
+}
+
+test("fetch_pinned_messages follows hasMore with the oldest pinnedAt as the cursor", async () => {
+  const start = Date.parse("2026-09-01T00:00:00Z");
+  const first = Array.from({ length: 50 }, (_, i) => fakePin(i, start - i * 60_000));
+  const second = Array.from({ length: 3 }, (_, i) => fakePin(50 + i, start - (50 + i) * 60_000));
+  const calls: Record<string, unknown>[] = [];
+  stubChannel({
+    messages: {
+      fetchPins: async (options: Record<string, unknown>) => {
+        calls.push(options);
+        return calls.length === 1
+          ? { items: first, hasMore: true }
+          : { items: second, hasMore: false };
+      },
+    },
+  });
+  const result = await handler("discord_fetch_pinned_messages")({ channel_id: CHANNEL });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].before, undefined, "the first page starts at the newest pin");
+  assert.equal(
+    (calls[1].before as Date).toISOString(),
+    first.at(-1)!.pinnedAt.toISOString(),
+    "the next page starts before the oldest pin received",
+  );
+  assert.equal(calls[0].limit, 50);
+  assert.equal(calls[0].cache, false);
+  const { messages: pins } = result.structuredContent as { messages: { id: string }[] };
+  assert.equal(pins.length, 53, "every page is returned");
+  assert.equal(pins[0].id, first[0].message.id);
+  assert.equal(pins.at(-1)!.id, second.at(-1)!.message.id);
+});
+
+test("fetch_pinned_messages stops when the cursor does not advance", async () => {
+  const page = [fakePin(1, Date.parse("2026-09-01T00:00:00Z"))];
+  let calls = 0;
+  stubChannel({
+    messages: {
+      fetchPins: async () => {
+        calls++;
+        return { items: page, hasMore: true };
+      },
+    },
+  });
+  await handler("discord_fetch_pinned_messages")({ channel_id: CHANNEL });
+  assert.equal(calls, 2, "a repeated page must end the walk instead of looping");
+});
+
+// ─── discord_create_thread ───────────────────────────────────────────────────
+
+function stubThreadParent(type: ChannelType, isThread = false) {
+  const creates: Record<string, unknown>[] = [];
+  stubChannel({
+    type,
+    parentId: isThread ? "666666666666666666" : null,
+    isThread: () => isThread,
+    threads: {
+      create: async (options: Record<string, unknown>) => {
+        creates.push(options);
+        return { id: "777777777777777777", name: options.name };
+      },
+    },
+  });
+  return creates;
+}
+
+test("create_thread creates standalone threads in text and announcement channels", async () => {
+  for (const type of [ChannelType.GuildText, ChannelType.GuildAnnouncement]) {
+    const creates = stubThreadParent(type);
+    const result = await handler("discord_create_thread")({ channel_id: CHANNEL, name: "topic" });
+    assert.match(textOf(result), /Thread "topic" created/, ChannelType[type]);
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0].name, "topic");
+    assert.equal(creates[0].autoArchiveDuration, 1440);
+    // discord.js picks the thread type from the parent; forcing PublicThread breaks announcements.
+    assert.equal(creates[0].type, undefined);
+    mock.restoreAll();
+  }
+});
+
+test("create_thread explains why a thread or a voice channel cannot hold a standalone thread", async () => {
+  const inThread = stubThreadParent(ChannelType.PublicThread, true);
+  await assert.rejects(
+    () => handler("discord_create_thread")({ channel_id: CHANNEL, name: "t" }),
+    /is itself a thread.*666666666666666666/,
+  );
+  assert.equal(inThread.length, 0);
+  mock.restoreAll();
+
+  const inVoice = stubThreadParent(ChannelType.GuildVoice);
+  await assert.rejects(
+    () => handler("discord_create_thread")({ channel_id: CHANNEL, name: "t" }),
+    /only be created in text or announcement channels.*GuildVoice/,
+  );
+  assert.equal(inVoice.length, 0);
+});
+
+// ─── discord_edit_embed ──────────────────────────────────────────────────────
+
+const BOT = "999999999999999999";
+
+/** Stubs a bot-authored message carrying `embeds` and records what edit() receives. */
+function stubEmbedMessage(embeds: Record<string, unknown>[]) {
+  const edits: { embeds: Record<string, unknown>[] }[] = [];
+  const msg = {
+    id: MESSAGE,
+    author: { id: BOT },
+    embeds: embeds.map((data) => ({ toJSON: () => ({ ...data }) })),
+    edit: async (options: { embeds: Record<string, unknown>[] }) => void edits.push(options),
+  };
+  stubChannel({ messages: { fetch: async () => msg } });
+  const client = discord as unknown as { user: unknown };
+  const previous = client.user;
+  client.user = { id: BOT };
+  return { edits, restore: () => void (client.user = previous) };
+}
+
+const titles = (edit: { embeds: Record<string, unknown>[] }) => edit.embeds.map((e) => e.title);
+const editEmbed = (args: Record<string, unknown>) =>
+  handler("discord_edit_embed")({ channel_id: CHANNEL, message_id: MESSAGE, ...args });
+
+test("edit_embed replaces only the chosen embed and keeps the others", async () => {
+  const { edits, restore } = stubEmbedMessage([{ title: "a" }, { title: "b" }, { title: "c" }]);
+  try {
+    await editEmbed({ title: "first" });
+    await editEmbed({ title: "second", embed_index: 1 });
+    await editEmbed({ title: "added", embed_index: 3 });
+    assert.deepEqual(titles(edits[0]), ["first", "b", "c"], "the default index is 0");
+    assert.deepEqual(titles(edits[1]), ["a", "second", "c"]);
+    assert.deepEqual(titles(edits[2]), ["a", "b", "c", "added"], "index == count appends");
+  } finally {
+    restore();
+  }
+});
+
+test("edit_embed adds the first embed to a message that has none", async () => {
+  const { edits, restore } = stubEmbedMessage([]);
+  try {
+    const result = await editEmbed({ title: "new" });
+    assert.deepEqual(titles(edits[0]), ["new"]);
+    assert.match(textOf(result), /added/);
+  } finally {
+    restore();
+  }
+});
+
+test("edit_embed rejects an index past the end and a merged total over 6000", async () => {
+  const { edits, restore } = stubEmbedMessage([{ title: "a", description: "x".repeat(4096) }]);
+  try {
+    await assert.rejects(() => editEmbed({ title: "t", embed_index: 2 }), /out of range.*1 embed/);
+    // The new embed alone is valid; only the sum with the kept embed is over.
+    await assert.rejects(
+      () => editEmbed({ description: "y".repeat(2000), embed_index: 1 }),
+      /6097 characters/,
+    );
+    assert.equal(edits.length, 0, "a rejected edit must not reach Discord");
+  } finally {
+    restore();
+  }
 });
