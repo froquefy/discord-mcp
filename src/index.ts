@@ -18,19 +18,32 @@ async function main() {
   console.error(`Discord MCP Server v${version} running on stdio.`);
 }
 
-function shutdown() {
+/** Longest wait for the gateway to close cleanly before exiting anyway. */
+const SHUTDOWN_TIMEOUT_MS = 3_000;
+let shuttingDown = false;
+
+async function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.error("Shutting down Discord MCP Server...");
-  discord.destroy();
-  process.exit(0);
+  await Promise.race([
+    discord.destroy().catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, SHUTDOWN_TIMEOUT_MS).unref()),
+  ]);
+  process.exit(code);
 }
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());
+// MCP clients stop a stdio server by closing its stdin, and a crashed client just leaves
+// the pipe closed. Windows does not kill children with their parent, and the open gateway
+// socket keeps Node alive, so without this every client restart orphans a bot session.
+process.stdin.on("end", () => void shutdown());
+process.stdin.on("close", () => void shutdown());
 process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", reason));
 process.on("uncaughtException", (err) => console.error("Uncaught exception:", err));
 
 main().catch((err) => {
   console.error("Fatal:", err);
-  discord.destroy();
-  process.exit(1);
+  void shutdown(1);
 });
