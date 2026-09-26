@@ -213,7 +213,7 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 
 ---
 
-## Available Tools (99)
+## Available Tools (100)
 
 ### Discovery & Navigation (4 tools)
 
@@ -262,16 +262,17 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 | `discord_follow_announcement_channel` | Follow an announcement channel           |
 | `discord_lock_channel_permissions`    | Sync permissions with parent category    |
 
-### Channel Permissions (6 tools)
+### Channel Permissions (7 tools)
 
-| Tool                                | Description                                      |
-| ----------------------------------- | ------------------------------------------------ |
-| `discord_get_channel_permissions`   | List all permission overwrites on a channel      |
-| `discord_set_role_permission`       | Allow/deny permissions for a role on a channel   |
-| `discord_set_member_permission`     | Allow/deny permissions for a member on a channel |
-| `discord_reset_channel_permissions` | Remove all overwrites (reset to inherited)       |
-| `discord_copy_permissions`          | Copy overwrites from one channel to another      |
-| `discord_audit_permissions`         | Full permission audit for all channels           |
+| Tool                                  | Description                                            |
+| ------------------------------------- | ------------------------------------------------------ |
+| `discord_get_channel_permissions`     | List all permission overwrites on a channel            |
+| `discord_set_role_permission`         | Allow/deny/clear permissions for a role on a channel   |
+| `discord_set_member_permission`       | Allow/deny/clear permissions for a member on a channel |
+| `discord_delete_permission_overwrite` | Remove one role's or member's overwrite from a channel |
+| `discord_reset_channel_permissions`   | Remove all overwrites (reset to inherited)             |
+| `discord_copy_permissions`            | Copy overwrites between channels of the same server    |
+| `discord_audit_permissions`           | Full permission audit for all channels                 |
 
 ### Members (11 tools)
 
