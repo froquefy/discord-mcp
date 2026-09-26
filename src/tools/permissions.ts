@@ -1,10 +1,80 @@
-import { PermissionOverwriteOptions, GuildChannel } from "discord.js";
+import { PermissionOverwriteOptions, GuildChannel, OverwriteType } from "discord.js";
 import { z } from "zod";
 import { discord, getGuildChannel, serializePermissions, parsePermissionNames } from "../client.js";
 import { defineTool, defineModule, snowflake, guildId, structured } from "./define.js";
 
-/** Flag names as an array, or a JSON-encoded array string (some clients serialize arrays). */
-const permFlags = z.union([z.array(z.string()), z.string()]).optional();
+/**
+ * Flag names as an array, or a JSON-encoded array string (some clients serialize
+ * arrays). Parsed and validated at schema time, so handlers receive a string[]
+ * (empty when omitted) and unknown flag names fail as argument errors.
+ */
+const permFlags = z
+  .union([z.array(z.string()), z.string()])
+  .optional()
+  .transform((value, ctx) => {
+    try {
+      return parsePermissionNames(value);
+    } catch (err) {
+      ctx.addIssue({ code: "custom", message: (err as Error).message });
+      return z.NEVER;
+    }
+  });
+
+/** The allow / deny lists shared by the two set_*_permission tools. */
+const overwriteFlagsShape = {
+  allow: permFlags.describe(
+    "Permission flag names to allow, e.g. ['SendMessages','ViewChannel'] (or the same array JSON-encoded as a string). Uses Discord PermissionsBitField flag names.",
+  ),
+  deny: permFlags.describe(
+    "Permission flag names to deny, e.g. ['SendMessages'] (or the same array JSON-encoded as a string).",
+  ),
+  reason: z.string().optional().describe("Optional reason recorded in the server audit log."),
+};
+
+type OverwriteFlags = { allow: string[]; deny: string[] };
+
+/**
+ * Object-level checks for the allow/deny lists: at least one flag must be given
+ * (an empty call would only create an empty overwrite), and no flag may appear in
+ * both lists (discord.js would silently let the deny win).
+ */
+function checkOverwriteFlags(args: OverwriteFlags, ctx: z.RefinementCtx): void {
+  if (args.allow.length + args.deny.length === 0)
+    ctx.addIssue({
+      code: "custom",
+      message: "Provide at least one permission flag in allow or deny.",
+    });
+  const overlap = overlappingFlags(args);
+  if (overlap.length > 0)
+    ctx.addIssue({
+      code: "custom",
+      message: `A flag can be in only one of allow and deny; found in both: ${overlap.join(", ")}.`,
+    });
+}
+
+/** Flag names that appear in both the allow and the deny list. */
+function overlappingFlags({ allow, deny }: OverwriteFlags): string[] {
+  const denied = new Set(deny);
+  return [...new Set(allow)].filter((flag) => denied.has(flag));
+}
+
+/** Maps the lists onto discord.js overwrite options: true = allow, false = deny. */
+function toOverwriteOptions({ allow, deny }: OverwriteFlags): PermissionOverwriteOptions {
+  const options: Record<string, boolean> = {};
+  for (const p of allow) options[p] = true;
+  for (const p of deny) options[p] = false;
+  return options as PermissionOverwriteOptions;
+}
+
+/** Human-readable summary of what an overwrite update changed. */
+function describeChange({ allow, deny }: OverwriteFlags): string {
+  return [
+    allow.length ? `allowed: ${allow.join(", ")}` : "",
+    deny.length ? `denied: ${deny.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
 
 const channelOverwriteSummary = z.object({
   id: z.string(),
@@ -47,7 +117,7 @@ const tools = [
   defineTool({
     name: "discord_set_role_permission",
     description:
-      "Add or update a per-channel permission overwrite for a role, allowing and/or denying specific permissions. Merges with the role's existing overwrite (does not reset it). Denying View Channel to @everyone also locks the bot out unless it holds an allow overwrite of its own; grant that with discord_set_member_permission before the deny. Requires the Manage Roles permission. Use discord_set_member_permission to target a single member instead.",
+      "Add or update a per-channel permission overwrite for a role, allowing and/or denying specific permissions. Merges with the role's existing overwrite (flags you don't list are left as they are); a flag may not be both allowed and denied, and at least one flag is required. Denying View Channel to @everyone (whose role ID is the server ID) also locks the bot out unless it holds an allow overwrite of its own; grant that with discord_set_member_permission before the deny. Requires the Manage Roles permission. Use discord_set_member_permission to target a single member instead.",
     annotations: {
       title: "Set role channel permission",
       readOnlyHint: false,
@@ -55,30 +125,33 @@ const tools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    schema: z.object({
-      channel_id: snowflake.describe("ID (snowflake) of the channel to set the overwrite on."),
-      role_id: snowflake.describe("ID (snowflake) of the role to grant/deny permissions for."),
-      allow: permFlags.describe(
-        "Permission flag names to allow, e.g. ['SendMessages','ViewChannel'] (or the same array JSON-encoded as a string). Uses Discord PermissionsBitField flag names.",
-      ),
-      deny: permFlags.describe(
-        "Permission flag names to deny, e.g. ['SendMessages'] (or the same array JSON-encoded as a string).",
-      ),
-      reason: z.string().optional().describe("Optional reason recorded in the server audit log."),
-    }),
+    schema: z
+      .object({
+        channel_id: snowflake.describe("ID (snowflake) of the channel to set the overwrite on."),
+        role_id: snowflake.describe(
+          "ID (snowflake) of a role in the channel's server to grant/deny permissions for. The @everyone role's ID is the server ID.",
+        ),
+        ...overwriteFlagsShape,
+      })
+      .superRefine(checkOverwriteFlags),
     handle: async ({ channel_id, role_id, allow, deny, reason }) => {
       const channel = await getGuildChannel(channel_id);
-      const options: PermissionOverwriteOptions = {};
-      parsePermissionNames(allow).forEach((p) => {
-        (options as Record<string, boolean>)[p] = true;
+      const role = await channel.guild.roles.fetch(role_id);
+      if (!role)
+        throw new Error(
+          `Role ${role_id} does not exist in the server of #${channel.name}; role_id must be a role of that server (the @everyone role's ID is the server ID). To target a user, use discord_set_member_permission.`,
+        );
+      // An explicit type skips discord.js's cache-only role/user resolution.
+      await channel.permissionOverwrites.edit(role.id, toOverwriteOptions({ allow, deny }), {
+        type: OverwriteType.Role,
+        reason,
       });
-      parsePermissionNames(deny).forEach((p) => {
-        (options as Record<string, boolean>)[p] = false;
-      });
-      await channel.permissionOverwrites.edit(role_id, options, { reason });
       return {
         content: [
-          { type: "text", text: `✅ Permissions updated for role ${role_id} on #${channel.name}.` },
+          {
+            type: "text",
+            text: `✅ Permissions updated for role "${role.name}" on #${channel.name} (${describeChange({ allow, deny })}).`,
+          },
         ],
       };
     },
@@ -86,7 +159,7 @@ const tools = [
   defineTool({
     name: "discord_set_member_permission",
     description:
-      "Add or update a per-channel permission overwrite for a single member, allowing and/or denying specific permissions. Merges with the member's existing overwrite. Requires the Manage Roles permission. Use discord_set_role_permission to target a whole role instead.",
+      "Add or update a per-channel permission overwrite for a single member, allowing and/or denying specific permissions. Merges with the member's existing overwrite (flags you don't list are left as they are); a flag may not be both allowed and denied, and at least one flag is required. Works whether or not the user is cached. Requires the Manage Roles permission. Use discord_set_role_permission to target a whole role instead.",
     annotations: {
       title: "Set member channel permission",
       readOnlyHint: false,
@@ -94,32 +167,26 @@ const tools = [
       idempotentHint: true,
       openWorldHint: true,
     },
-    schema: z.object({
-      channel_id: snowflake.describe("ID (snowflake) of the channel to set the overwrite on."),
-      user_id: snowflake.describe("ID (snowflake) of the member to grant/deny permissions for."),
-      allow: permFlags.describe(
-        "Permission flag names to allow, e.g. ['ViewChannel'] (or the same array JSON-encoded as a string). Uses Discord PermissionsBitField flag names.",
-      ),
-      deny: permFlags.describe(
-        "Permission flag names to deny (array, or JSON-encoded array string).",
-      ),
-      reason: z.string().optional().describe("Optional reason recorded in the server audit log."),
-    }),
+    schema: z
+      .object({
+        channel_id: snowflake.describe("ID (snowflake) of the channel to set the overwrite on."),
+        user_id: snowflake.describe("ID (snowflake) of the member to grant/deny permissions for."),
+        ...overwriteFlagsShape,
+      })
+      .superRefine(checkOverwriteFlags),
     handle: async ({ channel_id, user_id, allow, deny, reason }) => {
       const channel = await getGuildChannel(channel_id);
-      const options: PermissionOverwriteOptions = {};
-      parsePermissionNames(allow).forEach((p) => {
-        (options as Record<string, boolean>)[p] = true;
+      // An explicit type skips discord.js's cache-only user resolution, which fails
+      // for any user not currently cached ("not a User nor a Role").
+      await channel.permissionOverwrites.edit(user_id, toOverwriteOptions({ allow, deny }), {
+        type: OverwriteType.Member,
+        reason,
       });
-      parsePermissionNames(deny).forEach((p) => {
-        (options as Record<string, boolean>)[p] = false;
-      });
-      await channel.permissionOverwrites.edit(user_id, options, { reason });
       return {
         content: [
           {
             type: "text",
-            text: `✅ Permissions updated for member ${user_id} on #${channel.name}.`,
+            text: `✅ Permissions updated for member ${user_id} on #${channel.name} (${describeChange({ allow, deny })}).`,
           },
         ],
       };
@@ -155,7 +222,7 @@ const tools = [
   defineTool({
     name: "discord_copy_permissions",
     description:
-      "Replace the target channel's permission overwrites with a copy of the source channel's. The target's existing overwrites are overwritten. Requires the Manage Roles permission. Returns a confirmation.",
+      "Replace the target channel's permission overwrites with a copy of the source channel's. Both channels must be in the same server (role and member overwrites do not carry across servers). The target's existing overwrites are overwritten wholesale. Requires the Manage Roles permission. Returns a confirmation.",
     annotations: {
       title: "Copy channel permissions",
       readOnlyHint: false,
@@ -168,13 +235,20 @@ const tools = [
         "ID (snowflake) of the channel to copy overwrites from.",
       ),
       target_channel_id: snowflake.describe(
-        "ID (snowflake) of the channel whose overwrites will be replaced.",
+        "ID (snowflake) of the channel whose overwrites will be replaced; must be in the same server as the source.",
       ),
       reason: z.string().optional().describe("Optional reason recorded in the server audit log."),
     }),
     handle: async ({ source_channel_id, target_channel_id, reason }) => {
       const source = await getGuildChannel(source_channel_id);
       const target = await getGuildChannel(target_channel_id);
+      // Role IDs (including @everyone, whose ID is the source server's ID) do not exist in
+      // another server, so a cross-server copy would silently drop them and could open
+      // a private target channel to everyone.
+      if (source.guildId !== target.guildId)
+        throw new Error(
+          `#${source.name} and #${target.name} are in different servers; permission overwrites can only be copied between channels of the same server.`,
+        );
       const overwrites = source.permissionOverwrites.cache.map((ow) => ({
         id: ow.id,
         type: ow.type,
