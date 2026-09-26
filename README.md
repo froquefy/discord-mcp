@@ -216,7 +216,7 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 
 ---
 
-## Available Tools (100)
+## Available Tools (101)
 
 ### Discovery & Navigation (5 tools)
 
