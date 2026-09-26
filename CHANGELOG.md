@@ -4,7 +4,7 @@
 
 ### Added
 
-- `discord_read_messages`, `discord_search_messages`, `discord_search_guild_messages` and `discord_fetch_pinned_messages` return each message's embeds (title, url, description, color, author, fields, footer, image and thumbnail urls, timestamp). Bots such as suggestion, ticket and log bots usually leave `content` empty and put all their text in embeds, which these tools previously dropped, so bot messages read as blank
+- `discord_read_messages`, `discord_search_messages`, `discord_search_guild_messages`, `discord_fetch_pinned_messages`, `discord_read_dms` and `discord_fetch_webhook_message` return each message's embeds (title, url, description, color, author, fields, footer, image and thumbnail urls, timestamp). Bots such as suggestion, ticket and log bots usually leave `content` empty and put all their text in embeds, which these tools previously dropped, so bot messages read as blank
 - `discord_search_messages` matches its keyword against embed text as well as message content
 - `DISCORD_MCP_READ_ONLY=true` exposes only read-only tools, and `DISCORD_MCP_DISABLED_TOOLS` hides named tools while keeping the rest of their toolset. Every toolset mixes reads and writes, so `DISCORD_MCP_TOOLSETS` alone could not give a read-only server. Unknown tool names abort startup
 - `discord_get_server_stats` reports the online member count and announcement, stage, forum and media channel counts, and splits humans from bots exactly on request (`include_bot_count`)
@@ -16,6 +16,11 @@
 - `discord_delete_permission_overwrite` removes one role's or member's overwrite from a channel, and `discord_set_role_permission` / `discord_set_member_permission` take a `clear` list that resets flags to inherit. Before, the only undo was `discord_reset_channel_permissions`, which wipes every overwrite
 - `discord_get_audit_log` returns each entry's `executorId`, `targetId`, `changes` and `extra`, and takes `user_id` and `before` filters with a `nextCursor`
 - `discord_list_roles` shows `managed` and `editable`; `discord_get_member_info` shows `administrator`
+- Message summaries show `reply_to` on replies and `forwarded` (the original's content, embeds, attachment count, timestamp and ids) on forwards, whose own content is empty; the channel keyword search matches forwarded content too
+- `discord_search_guild_messages` takes `offset` paging, `has` content-type filters (with `-` negation), `min_id` / `max_id`, `sort_order` and `include_nsfw`, and returns `total_results`; `query` is optional so filter-only searches work
+- `discord_read_dms` pages with `before` / `after` / `around` / `since` like `discord_read_messages`, and `discord_get_reactions` takes an `after` cursor past 100 users
+- Webhook message tools take `thread_id`, and sending takes `thread_name` and `applied_tags` to open a post through a forum or media channel webhook
+- `discord_edit_embed` takes `embed_index` to replace or append one embed while keeping the others; it used to delete every other embed on the message
 
 ### Changed
 
@@ -29,6 +34,9 @@
 - Kick, ban, timeout, role add/remove and `discord_set_role_position` check the bot's permission and the role hierarchy first and name the reason (server owner, higher role, managed role, administrators cannot be timed out) instead of failing with an opaque 50013
 - `discord_bulk_ban` drops duplicate IDs, skips the server owner and the bot, and returns structured `bannedUsers` / `failedUsers`, so the dry run matches what the real call does
 - Role and overwrite permission lists show the flags actually set: an Administrator role reads `["Administrator", ...]` rather than every flag, and the deprecated `ManageEmojisAndStickers` alias is no longer listed
+- `discord_create_thread` creates standalone threads in announcement channels too
+- `discord_fetch_pinned_messages` returns every pin, following Discord's 50-per-page pin pagination, instead of only the first page
+- Embed inputs enforce Discord's limits at parse time (title 256, description 4096, 25 fields, field name 256 and value 1024, footer 2048, author 256, 6000 characters per message), so an oversized embed fails naming the field instead of with an opaque builder error
 
 ### Fixed
 
@@ -54,6 +62,10 @@
 - A 40320-minute timeout could land past Discord's 28-day cap because of clock skew
 - Listing members with the Server Members intent off, and acting on a user who is not in the server, now explain the actual cause
 - Prune needs Manage Server as well as Kick Members; its description said only the latter
+- `discord_remove_reactions` with `user_id` but no `emoji` removed every reaction on the message; `user_id` now requires `emoji`
+- `discord_bulk_delete_messages` counted system messages Discord refuses to delete (thread starters, renames), so the real call could fail after a clean preview; both paths now use the same filtered set and the preview lists it
+- Guild search hits in threads and forum posts showed `unknown` as the channel name
+- `discord_create_webhook` accepted a thread ID and failed at the API; it now says to create the webhook on the parent and post with `thread_id`
 
 ### Security
 
@@ -61,6 +73,8 @@
 - Reading a role with Administrator listed every permission, so a model that removed `Administrator` and wrote the rest back through `discord_edit_role` (a full replace) granted all of them explicitly
 - `discord_copy_permissions` copied overwrites across servers, where role IDs (including @everyone) do not exist, which could make a private target channel public; it now requires both channels to be in one server
 - Permission flag names are checked as own keys, so `__proto__` or `toString` no longer pass as flags, and a flag in both allow and deny, or an empty overwrite, is rejected instead of silently resolved
+- DM tools ignored `DISCORD_ALLOWED_GUILDS`, so they could message and read the DMs of users who share only a non-allowed guild with the bot; while the allow-list is set they only reach members of an allowed guild
+- `discord_list_webhooks` is annotated read-only yet returned every webhook token, which lets anyone post as the webhook; tokens are withheld unless `include_tokens` is set
 
 ## [2.2.0] - 2026-09-03
 
