@@ -1,7 +1,19 @@
-import { ChannelType, type Guild, type NonThreadGuildBasedChannel } from "discord.js";
+import {
+  ChannelType,
+  DiscordAPIError,
+  RESTJSONErrorCodes,
+  type AnyThreadChannel,
+  type FetchedThreadsMore,
+  type ForumChannel,
+  type Guild,
+  type MediaChannel,
+  type NewsChannel,
+  type NonThreadGuildBasedChannel,
+  type TextChannel,
+} from "discord.js";
 import { z } from "zod";
-import { discord, isGuildAllowed } from "../client.js";
-import { defineTool, defineModule, guildId, structured } from "./define.js";
+import { discord, fetchChannelChecked, isGuildAllowed } from "../client.js";
+import { defineTool, defineModule, guildId, intIn, snowflake, structured } from "./define.js";
 
 /**
  * Modern channel type names. `ChannelType[n]` reverse-maps to the deprecated aliases
@@ -118,6 +130,57 @@ function listChildren(channels: NonThreadGuildBasedChannel[]): z.infer<typeof li
   });
 }
 
+/** Channels whose threads discord_list_threads can list. */
+const THREAD_PARENT_TYPES: readonly ChannelType[] = [
+  ChannelType.GuildText,
+  ChannelType.GuildAnnouncement,
+  ChannelType.GuildForum,
+  ChannelType.GuildMedia,
+];
+
+type ThreadParent = TextChannel | NewsChannel | ForumChannel | MediaChannel;
+
+const threadEntry = z.object({
+  id: z.string(),
+  name: z.string(),
+  parent_id: z.string().nullable(),
+  parent_name: z.string().nullable(),
+  type: z.string(),
+  archived: z.boolean().nullable(),
+  locked: z.boolean().nullable(),
+  message_count: z.number().nullable(),
+  member_count: z.number().nullable(),
+  created_at: z.string().nullable(),
+  archive_timestamp: z.string().nullable(),
+  applied_tags: z.array(z.string()),
+});
+
+function summarizeThread(guild: Guild, t: AnyThreadChannel): z.infer<typeof threadEntry> {
+  return {
+    id: t.id,
+    name: t.name,
+    parent_id: t.parentId,
+    parent_name: t.parentId ? (guild.channels.cache.get(t.parentId)?.name ?? null) : null,
+    type: typeName(t.type),
+    archived: t.archived ?? null,
+    locked: t.locked ?? null,
+    message_count: t.messageCount ?? null,
+    member_count: t.memberCount ?? null,
+    created_at: t.createdAt?.toISOString() ?? null,
+    archive_timestamp: t.archivedAt?.toISOString() ?? null,
+    applied_tags: t.appliedTags ?? [],
+  };
+}
+
+/** True for the errors Discord returns when the bot may not list private archived threads. */
+function isAccessDenied(err: unknown): boolean {
+  return (
+    err instanceof DiscordAPIError &&
+    (err.code === RESTJSONErrorCodes.MissingAccess ||
+      err.code === RESTJSONErrorCodes.MissingPermissions)
+  );
+}
+
 /** Tool definitions for server/guild discovery and channel navigation. */
 const tools = [
   defineTool({
@@ -186,7 +249,7 @@ const tools = [
   defineTool({
     name: "discord_list_channels",
     description:
-      "List every channel in a server (threads excluded), in the order the Discord client shows them. Returns { categories: [{ id, name, position, channels: [...] }], uncategorized: [...] }: categories in display order, each with its channels, and the channels outside any category. Each channel has id, name, type (GuildText, GuildVoice, GuildAnnouncement, GuildStageVoice, GuildForum, GuildMedia…), parent_id and position. Within a parent, text-like channels (text, announcement, forum, media) come first and voice-like channels (voice, stage) below them, and position is the zero-based index within that group, as discord_set_channel_position takes it; a category's position is its index among categories. Read-only. Use discord_find_channel_by_name to locate a specific channel.",
+      "List every channel in a server (threads excluded; use discord_list_threads), in the order the Discord client shows them. Returns { categories: [{ id, name, position, channels: [...] }], uncategorized: [...] }: categories in display order, each with its channels, and the channels outside any category. Each channel has id, name, type (GuildText, GuildVoice, GuildAnnouncement, GuildStageVoice, GuildForum, GuildMedia…), parent_id and position. Within a parent, text-like channels (text, announcement, forum, media) come first and voice-like channels (voice, stage) below them, and position is the zero-based index within that group, as discord_set_channel_position takes it; a category's position is its index among categories. Read-only. Use discord_find_channel_by_name to locate a specific channel.",
     annotations: { title: "List channels", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       guild_id: guildId,
@@ -232,7 +295,7 @@ const tools = [
   defineTool({
     name: "discord_find_channel_by_name",
     description:
-      "Find channels whose name contains a substring (case-insensitive). Threads are not searched. Returns { matches: [...] } with id, name, type and parent_id (the category, or null). Read-only. Useful for resolving a channel_id when you only know the channel's name.",
+      "Find channels whose name contains a substring (case-insensitive). Threads are not searched; use discord_list_threads for those. Returns { matches: [...] } with id, name, type and parent_id (the category, or null). Read-only. Useful for resolving a channel_id when you only know the channel's name.",
     annotations: { title: "Find channel by name", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       guild_id: guildId,
@@ -246,6 +309,117 @@ const tools = [
         .filter((c) => c.name.toLowerCase().includes(keyword))
         .map((c) => ({ id: c.id, name: c.name, type: typeName(c.type), parent_id: c.parentId }));
       return structured({ matches });
+    },
+  }),
+  defineTool({
+    name: "discord_list_threads",
+    description:
+      "List threads in a server: threads of text and announcement channels and posts of forum and media channels. By default returns the active (non-archived) threads of the whole server, or of one parent channel when channel_id is given. With include_archived (requires channel_id) it also returns one page of that channel's archived threads, most recently archived first; if has_more is true, pass next_before back as before for the next page (active threads are omitted when before is set). Private archived threads need the Manage Threads permission and are skipped without it (private_archived_skipped: true). Read-only. Returns { threads: [...], active_total, has_more, next_before, private_archived_skipped }; each thread has id, name, parent_id, parent_name, type (PublicThread, PrivateThread, AnnouncementThread), archived, locked, message_count, member_count, created_at, archive_timestamp, applied_tags. Use discord_read_messages with a thread id to read it.",
+    annotations: { title: "List threads", readOnlyHint: true, openWorldHint: true },
+    schema: z
+      .object({
+        guild_id: guildId,
+        channel_id: snowflake
+          .optional()
+          .describe(
+            "Only list threads of this parent channel (snowflake): a text, announcement, forum or media channel of guild_id. Required with include_archived.",
+          ),
+        include_archived: z
+          .boolean()
+          .default(false)
+          .describe(
+            "If true, also list the parent channel's archived threads, one page at a time. Requires channel_id: Discord lists archived threads per channel. Default false.",
+          ),
+        limit: intIn(1, 100)
+          .default(50)
+          .describe(
+            "Maximum active threads returned (newest first; active_total gives the full count), and page size of archived threads (1–100). Default 50.",
+          ),
+        before: z.iso
+          .datetime({ offset: true })
+          .optional()
+          .describe(
+            "Archived-thread paging cursor: an ISO timestamp. Pass the previous response's next_before to get older archived threads. Requires include_archived; active threads are omitted when set.",
+          ),
+      })
+      .refine(
+        (a) => !a.include_archived || a.channel_id !== undefined,
+        "include_archived requires channel_id: Discord lists archived threads per parent channel.",
+      )
+      .refine(
+        (a) => a.before === undefined || a.include_archived,
+        "before pages through archived threads, so it requires include_archived (and channel_id).",
+      ),
+    outputSchema: z.object({
+      threads: z.array(threadEntry),
+      active_total: z.number().nullable(),
+      has_more: z.boolean(),
+      next_before: z.string().nullable(),
+      private_archived_skipped: z.boolean(),
+    }),
+    handle: async ({ guild_id, channel_id, include_archived, limit, before }) => {
+      const guild = await discord.guilds.fetch(guild_id);
+      let parent: ThreadParent | undefined;
+      if (channel_id !== undefined) {
+        const channel = await fetchChannelChecked(channel_id);
+        if (!channel || !("guildId" in channel) || channel.guildId !== guild_id)
+          throw new Error(`Channel ${channel_id} is not a channel of guild ${guild_id}.`);
+        if (!THREAD_PARENT_TYPES.includes(channel.type))
+          throw new Error(
+            `Channel ${channel_id} is a ${typeName(channel.type)}, which holds no threads. Pass a text, announcement, forum or media channel.`,
+          );
+        parent = channel as ThreadParent;
+      }
+
+      const threads: z.infer<typeof threadEntry>[] = [];
+      let activeTotal: number | null = null;
+      if (before === undefined) {
+        const active = [...(await guild.channels.fetchActiveThreads()).threads.values()]
+          .filter((t) => channel_id === undefined || t.parentId === channel_id)
+          .sort((a, b) => compareIds(b.id, a.id));
+        activeTotal = active.length;
+        threads.push(...active.slice(0, limit).map((t) => summarizeThread(guild, t)));
+      }
+
+      let hasMore = false;
+      let nextBefore: string | null = null;
+      let privateSkipped = false;
+      if (include_archived && parent) {
+        const pages: FetchedThreadsMore[] = [
+          await parent.threads.fetchArchived({ type: "public", limit, before }),
+        ];
+        // Only text channels hold private threads; listing them all needs Manage Threads.
+        if (parent.type === ChannelType.GuildText) {
+          try {
+            pages.push(
+              await parent.threads.fetchArchived({
+                type: "private",
+                fetchAll: true,
+                limit,
+                before,
+              }),
+            );
+          } catch (err) {
+            if (!isAccessDenied(err)) throw err;
+            privateSkipped = true;
+          }
+        }
+        const archived = pages
+          .flatMap((page) => [...page.threads.values()])
+          .sort((a, b) => (b.archiveTimestamp ?? 0) - (a.archiveTimestamp ?? 0));
+        const page = archived.slice(0, limit);
+        hasMore = archived.length > limit || pages.some((p) => p.hasMore === true);
+        nextBefore = hasMore ? (page.at(-1)?.archivedAt?.toISOString() ?? null) : null;
+        threads.push(...page.map((t) => summarizeThread(guild, t)));
+      }
+
+      return structured({
+        threads,
+        active_total: activeTotal,
+        has_more: hasMore,
+        next_before: nextBefore,
+        private_archived_skipped: privateSkipped,
+      });
     },
   }),
 ];
