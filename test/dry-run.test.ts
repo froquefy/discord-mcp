@@ -1,5 +1,6 @@
 import { test, mock, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { PermissionsBitField } from "discord.js";
 import { discord } from "../src/client.js";
 import messages from "../src/tools/messages.js";
 import channels from "../src/tools/channels.js";
@@ -103,9 +104,23 @@ test("prune_members: dry_run flips Discord's native dry flag", async () => {
 test("ban and kick propagate the audit-log reason to the terminal discord.js call", async () => {
   const bans: unknown[][] = [];
   const kicks: unknown[] = [];
-  const fakeMember = { user: { tag: "u#0" }, kick: async (r: unknown) => void kicks.push(r) };
+  // kick/ban pre-check the role hierarchy, so the member and the bot need rank + perms.
+  const fakeMember = {
+    id: USER,
+    user: { tag: "u#0" },
+    roles: { highest: { name: "member", position: 1 } },
+    permissions: new PermissionsBitField(),
+    kick: async (r: unknown) => void kicks.push(r),
+  };
+  const me = {
+    id: "999999999999999999",
+    roles: { highest: { name: "bot", position: 5 } },
+    permissions: new PermissionsBitField(PermissionsBitField.Flags.Administrator),
+  };
   const fakeGuild = {
+    ownerId: "888888888888888888",
     members: {
+      me,
       ban: async (...args: unknown[]) => void bans.push(args),
       fetch: async () => fakeMember,
     },

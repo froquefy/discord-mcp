@@ -310,7 +310,8 @@ export function parsePermissionNames(value: string[] | string | undefined): stri
   if (!Array.isArray(names) || !names.every((n) => typeof n === "string"))
     throw new Error("Invalid permission list: expected an array of permission flag names.");
   for (const name of names) {
-    if (!(name in PermissionsBitField.Flags))
+    // Own keys only: `in` would also accept inherited names like "toString" or "__proto__".
+    if (!Object.hasOwn(PermissionsBitField.Flags, name))
       throw new Error(
         `Unknown permission flag: "${name}". Use Discord PermissionsBitField flag names like "SendMessages".`,
       );
@@ -334,12 +335,26 @@ export function validateId(value: unknown, label: string): string {
 
 /**
  * Converts a PermissionsBitField into a human-readable array of permission names.
+ * By default only the bits actually set are listed, so an Administrator role reads
+ * back as ["Administrator", ...its other set bits] rather than every flag: a list
+ * that a caller edits and writes back must not turn Administrator into its expansion.
+ * The deprecated alias ManageEmojisAndStickers (same bit as ManageGuildExpressions)
+ * is never listed.
  * @param perms - The bitfield to serialize.
+ * @param options.expandAdministrator - List every flag when Administrator is set. Only
+ * for EFFECTIVE permissions (what a member can actually do), never for a role's or an
+ * overwrite's own permission set.
  * @returns Array of permission flag names (e.g. ["SendMessages", "ViewChannel"]).
  */
-export function serializePermissions(perms: Readonly<PermissionsBitField>): string[] {
-  return Object.keys(PermissionsBitField.Flags).filter((flag) =>
-    perms.has(flag as keyof typeof PermissionsBitField.Flags),
+export function serializePermissions(
+  perms: Readonly<PermissionsBitField>,
+  { expandAdministrator = false }: { expandAdministrator?: boolean } = {},
+): string[] {
+  const deprecatedAliases = new Set(["ManageEmojisAndStickers"]);
+  return Object.keys(PermissionsBitField.Flags).filter(
+    (flag) =>
+      !deprecatedAliases.has(flag) &&
+      perms.has(flag as keyof typeof PermissionsBitField.Flags, expandAdministrator),
   );
 }
 
