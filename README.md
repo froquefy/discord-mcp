@@ -216,9 +216,9 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 
 ---
 
-## Available Tools (99)
+## Available Tools (100)
 
-### Discovery & Navigation (4 tools)
+### Discovery & Navigation (5 tools)
 
 | Tool                           | Description                                                      |
 | ------------------------------ | ---------------------------------------------------------------- |
@@ -226,6 +226,7 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 | `discord_get_guild_info`       | Get detailed guild info (name, members, channels, roles, boosts) |
 | `discord_list_channels`        | List all channels in a guild grouped by category                 |
 | `discord_find_channel_by_name` | Find a channel by name (partial match)                           |
+| `discord_list_threads`         | List active threads, or a channel's archived threads             |
 
 ### Messages (20 tools)
 
@@ -310,7 +311,7 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 
 | Tool                           | Description                          |
 | ------------------------------ | ------------------------------------ |
-| `discord_get_forum_channels`   | List all forum channels in a guild   |
+| `discord_get_forum_channels`   | List forum and media channels        |
 | `discord_create_forum_channel` | Create a new forum channel           |
 | `discord_create_forum_post`    | Create a post/thread in a forum      |
 | `discord_get_forum_post`       | Get a post's details and messages    |
