@@ -6,6 +6,29 @@
 
 - `discord_read_messages`, `discord_search_messages`, `discord_search_guild_messages` and `discord_fetch_pinned_messages` return each message's embeds (title, url, description, color, author, fields, footer, image and thumbnail urls, timestamp). Bots such as suggestion, ticket and log bots usually leave `content` empty and put all their text in embeds, which these tools previously dropped, so bot messages read as blank
 - `discord_search_messages` matches its keyword against embed text as well as message content
+- `DISCORD_MCP_READ_ONLY=true` exposes only read-only tools, and `DISCORD_MCP_DISABLED_TOOLS` hides named tools while keeping the rest of their toolset. Every toolset mixes reads and writes, so `DISCORD_MCP_TOOLSETS` alone could not give a read-only server. Unknown tool names abort startup
+- `discord_get_server_stats` reports the online member count and announcement, stage, forum and media channel counts, and splits humans from bots exactly on request (`include_bot_count`)
+- `server.json` declares the optional env vars, so registry installers offer them
+
+### Changed
+
+- Messages sent by the bot or a webhook no longer ping `@everyone` / `@here` unless `DISCORD_ALLOW_MASS_MENTIONS=true`, so text relayed from other users, or a prompt injection, cannot ping a whole server. User and role mentions are unaffected
+- Rate limits longer than 5 seconds, and route sublimits such as channel renames (2 per 10 minutes), fail the call with the route and the wait instead of blocking it for minutes and firing after the client gave up
+- `discord_get_server_stats`: `totalMembers` is Discord's fresh approximate count, and `humans` / `bots` are exact counts or `null`; the old `botsInCache` came from a member cache the sweeper empties every 15 minutes and is gone
+
+### Fixed
+
+- A failed or timed-out login left discord.js's cache sweepers stopped for the rest of the process, so every cache grew without bound after one bad attempt; the client is now reset and its sweepers re-armed
+- A fatal gateway close during login (4004 bad token, 4014 disallowed intents) fails at once with the reason instead of after the 30s READY timeout
+- A gateway that closed for good was trusted forever (the recovery hook listened for an event discord.js 14 never emits); the next tool call now logs in again
+- The server exits when the MCP client closes stdin, instead of leaving an orphaned bot session behind (Windows does not kill children with their parent)
+- A `.env` next to the package is read as well as the working directory's, since MCP clients spawn the server from their own directory
+- `discord_get_scheduled_event` returned a null or stale interested-user count from the cache
+- `discord_get_server_stats` counted cached threads as channels and reported a member total frozen at login when the Server Members intent was off
+
+### Security
+
+- `discord_create_event_invite` minted invites for a caller-chosen channel in any guild, bypassing `DISCORD_ALLOWED_GUILDS`; the channel must now belong to the event's guild
 
 ## [2.2.0] - 2026-09-03
 
