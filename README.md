@@ -308,7 +308,7 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 
 | Tool                           | Description                          |
 | ------------------------------ | ------------------------------------ |
-| `discord_get_forum_channels`   | List all forum channels in a guild   |
+| `discord_get_forum_channels`   | List forum and media channels        |
 | `discord_create_forum_channel` | Create a new forum channel           |
 | `discord_create_forum_post`    | Create a post/thread in a forum      |
 | `discord_get_forum_post`       | Get a post's details and messages    |
