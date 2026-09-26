@@ -13,6 +13,9 @@
 - Every forum tool accepts media channels, and `discord_get_forum_channels` lists them with a `type`
 - `discord_delete_forum_post` takes `dry_run`, true by default, like `discord_delete_channel`
 - `discord_get_forum_post` returns message embeds and attachment counts, plus the post body as `starterMessage` even when the post has more replies than `limit`
+- `discord_delete_permission_overwrite` removes one role's or member's overwrite from a channel, and `discord_set_role_permission` / `discord_set_member_permission` take a `clear` list that resets flags to inherit. Before, the only undo was `discord_reset_channel_permissions`, which wipes every overwrite
+- `discord_get_audit_log` returns each entry's `executorId`, `targetId`, `changes` and `extra`, and takes `user_id` and `before` filters with a `nextCursor`
+- `discord_list_roles` shows `managed` and `editable`; `discord_get_member_info` shows `administrator`
 
 ### Changed
 
@@ -23,6 +26,9 @@
 - `discord_get_forum_tags` returns `emoji_id` and `emoji_name` instead of `emoji`; `discord_set_forum_tags` accepts a tag `id` and `emoji_id`, and keeps the ids of tags it matches by name
 - `discord_find_channel_by_name` returns `parent_id`; `discord_list_guilds` returns `available` and nullable fields for guilds in an outage
 - `discord_get_invite` returns `null` for the counters its endpoint never includes, instead of `0` (which means unlimited / never expires)
+- Kick, ban, timeout, role add/remove and `discord_set_role_position` check the bot's permission and the role hierarchy first and name the reason (server owner, higher role, managed role, administrators cannot be timed out) instead of failing with an opaque 50013
+- `discord_bulk_ban` drops duplicate IDs, skips the server owner and the bot, and returns structured `bannedUsers` / `failedUsers`, so the dry run matches what the real call does
+- Role and overwrite permission lists show the flags actually set: an Administrator role reads `["Administrator", ...]` rather than every flag, and the deprecated `ManageEmojisAndStickers` alias is no longer listed
 
 ### Fixed
 
@@ -42,10 +48,19 @@
 - `discord_list_guilds` failed entirely while any guild was unavailable
 - `discord_get_guild_info` reported a member count frozen at login when the Server Members intent was off
 - Permission notes: `discord_create_forum_post` needs Send Messages, `discord_lock_channel_permissions` also needs Manage Channels
+- `discord_set_member_permission` failed with "not a User nor a Role" for any user not in the cache, which is nearly all of them once the sweeper runs
+- `discord_get_member_info` returned stale cached roles and timeouts, and showed timeouts that had already expired
+- `discord_edit_role` printed the old name after a rename; its description now says `color` clears gradient colours
+- A 40320-minute timeout could land past Discord's 28-day cap because of clock skew
+- Listing members with the Server Members intent off, and acting on a user who is not in the server, now explain the actual cause
+- Prune needs Manage Server as well as Kick Members; its description said only the latter
 
 ### Security
 
 - `discord_create_event_invite` minted invites for a caller-chosen channel in any guild, bypassing `DISCORD_ALLOWED_GUILDS`; the channel must now belong to the event's guild
+- Reading a role with Administrator listed every permission, so a model that removed `Administrator` and wrote the rest back through `discord_edit_role` (a full replace) granted all of them explicitly
+- `discord_copy_permissions` copied overwrites across servers, where role IDs (including @everyone) do not exist, which could make a private target channel public; it now requires both channels to be in one server
+- Permission flag names are checked as own keys, so `__proto__` or `toString` no longer pass as flags, and a flag in both allow and deny, or an empty overwrite, is rejected instead of silently resolved
 
 ## [2.2.0] - 2026-09-03
 
