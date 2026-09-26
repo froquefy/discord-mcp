@@ -1,4 +1,4 @@
-import { WebhookClient } from "discord.js";
+import { WebhookClient, type Webhook } from "discord.js";
 import { z } from "zod";
 import { discord, fetchChannelChecked, assertAllowedGuild, allowListActive } from "../client.js";
 import { buildEmbed, embedArraySchema } from "../embeds.js";
@@ -15,6 +15,20 @@ const webhookSummary = z.object({
   token: z.string().nullable(),
   creator: z.string().nullable(),
 });
+
+/**
+ * Serializes a listed webhook. Its token is a bearer secret (anyone holding it can
+ * post as the webhook), so it is only returned when the caller opts in.
+ */
+function summarizeWebhook(w: Webhook, includeToken: boolean): z.infer<typeof webhookSummary> {
+  return {
+    id: w.id,
+    name: w.name,
+    channel_id: w.channelId,
+    token: includeToken ? (w.token ?? null) : null,
+    creator: w.owner && "tag" in w.owner ? w.owner.tag : (w.owner?.username ?? null),
+  };
+}
 
 /** Tool definitions for managing webhooks and webhook-sent messages. */
 const tools = [
@@ -64,7 +78,7 @@ const tools = [
     schema: z.object({
       webhook_id: webhookId.describe("ID (snowflake) of the webhook to send through."),
       webhook_token: webhookToken.describe(
-        "Secret token of the webhook (from discord_create_webhook or discord_list_webhooks).",
+        "Secret token of the webhook (from discord_create_webhook, or discord_list_webhooks with include_tokens:true).",
       ),
       content: z
         .string()
@@ -176,7 +190,7 @@ const tools = [
   defineTool({
     name: "discord_list_webhooks",
     description:
-      "List the webhooks in a single channel or across a whole server (id, name, channel, token when visible, creator). Provide exactly one of channel_id or guild_id. Requires the Manage Webhooks permission. Read-only.",
+      "List the webhooks in a single channel or across a whole server (id, name, channel, creator). Provide exactly one of channel_id or guild_id. Tokens are withheld (null) unless include_tokens is true; a token lets anyone post as the webhook without authentication, so only request them to send through a webhook with discord_send_webhook_message. Requires the Manage Webhooks permission. Read-only.",
     annotations: { title: "List webhooks", readOnlyHint: true, openWorldHint: true },
     schema: z.object({
       channel_id: snowflake
@@ -189,32 +203,26 @@ const tools = [
         .describe(
           "Discord server (guild) ID (snowflake) to list all webhooks for. Mutually exclusive with channel_id.",
         ),
+      include_tokens: z
+        .boolean()
+        .default(false)
+        .describe(
+          "SENSITIVE. If true, return each webhook's secret token where Discord includes one (incoming webhooks). Default false: token is null. Anyone holding a token can post as that webhook, so treat returned tokens as secrets.",
+        ),
     }),
     outputSchema: z.object({ webhooks: z.array(webhookSummary) }),
-    handle: async ({ channel_id, guild_id }) => {
+    handle: async ({ channel_id, guild_id, include_tokens }) => {
       if (channel_id) {
         const channel = await fetchChannelChecked(channel_id);
         if (!channel || !("fetchWebhooks" in channel))
           throw new Error("Channel does not support webhooks.");
         const webhooks = await channel.fetchWebhooks();
-        const result = [...webhooks.values()].map((w) => ({
-          id: w.id,
-          name: w.name,
-          channel_id: w.channelId,
-          token: w.token ?? null,
-          creator: w.owner && "tag" in w.owner ? w.owner.tag : (w.owner?.username ?? null),
-        }));
+        const result = [...webhooks.values()].map((w) => summarizeWebhook(w, include_tokens));
         return structured({ webhooks: result });
       } else if (guild_id) {
         const guild = await discord.guilds.fetch(guild_id);
         const webhooks = await guild.fetchWebhooks();
-        const result = [...webhooks.values()].map((w) => ({
-          id: w.id,
-          name: w.name,
-          channel_id: w.channelId,
-          token: w.token ?? null,
-          creator: w.owner && "tag" in w.owner ? w.owner.tag : (w.owner?.username ?? null),
-        }));
+        const result = [...webhooks.values()].map((w) => summarizeWebhook(w, include_tokens));
         return structured({ webhooks: result });
       } else {
         throw new Error("Either channel_id or guild_id is required.");
