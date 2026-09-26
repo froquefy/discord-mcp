@@ -229,14 +229,16 @@ const tools = [
       owner: z.string(),
     }),
     handle: async ({ guild_id }) => {
-      const guild = await discord.guilds.fetch(guild_id);
+      // guild.memberCount freezes at login without the Server Members intent; the
+      // approximate count from a forced fetch is always current.
+      const guild = await discord.guilds.fetch({ guild: guild_id, withCounts: true, force: true });
       // The channel cache also holds every thread seen since login.
       const channelCount = guild.channels.cache.filter((c) => !THREAD_TYPES.includes(c.type)).size;
       return structured({
         id: guild.id,
         name: guild.name,
         description: guild.description,
-        memberCount: guild.memberCount,
+        memberCount: guild.approximateMemberCount ?? guild.memberCount,
         channelCount,
         roleCount: guild.roles.cache.size,
         boostLevel: guild.premiumTier,

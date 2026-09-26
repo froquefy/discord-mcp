@@ -167,3 +167,15 @@ test("list_guilds reports an unavailable guild instead of failing the whole call
     discord.guilds.cache.delete(down.id);
   }
 });
+
+test("get_guild_info reports the fresh approximate member count", async () => {
+  const guild = Object.assign(stubGuild([]), { approximateMemberCount: 3574 });
+  const fetch = mock.method(discord.guilds, "fetch", async () => guild as never);
+  const info = await handler("discord_get_guild_info")({ guild_id: GUILD });
+  assert.deepEqual(fetch.mock.calls[0].arguments[0], {
+    guild: GUILD,
+    withCounts: true,
+    force: true,
+  });
+  assert.equal((info.structuredContent as { memberCount: number }).memberCount, 3574);
+});
