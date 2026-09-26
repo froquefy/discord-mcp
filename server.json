@@ -22,6 +22,39 @@
           "isRequired": true,
           "isSecret": true,
           "format": "string"
+        },
+        {
+          "name": "DISCORD_GUILD_MEMBERS",
+          "description": "Request the Server Members privileged intent. Set to false if that toggle is off in the Developer Portal (otherwise the gateway closes with 4014).",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "true"
+        },
+        {
+          "name": "DISCORD_MESSAGE_CONTENT",
+          "description": "Request the Message Content privileged intent. Set to false if that toggle is off in the Developer Portal (otherwise the gateway closes with 4014).",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "true"
+        },
+        {
+          "name": "DISCORD_ALLOWED_GUILDS",
+          "description": "Comma-separated guild IDs the server may act on. Unset allows every guild the bot is in.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "DISCORD_MCP_TOOLSETS",
+          "description": "Comma-separated toolsets to expose (e.g. discovery,messages,members). Unset or all exposes every tool.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "DISCORD_ALLOW_MASS_MENTIONS",
+          "description": "Let messages sent by this server ping @everyone and @here.",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "false"
         }
       ]
     },
@@ -38,6 +71,39 @@
           "isRequired": true,
           "isSecret": true,
           "format": "string"
+        },
+        {
+          "name": "DISCORD_GUILD_MEMBERS",
+          "description": "Request the Server Members privileged intent. Set to false if that toggle is off in the Developer Portal (otherwise the gateway closes with 4014).",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "true"
+        },
+        {
+          "name": "DISCORD_MESSAGE_CONTENT",
+          "description": "Request the Message Content privileged intent. Set to false if that toggle is off in the Developer Portal (otherwise the gateway closes with 4014).",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "true"
+        },
+        {
+          "name": "DISCORD_ALLOWED_GUILDS",
+          "description": "Comma-separated guild IDs the server may act on. Unset allows every guild the bot is in.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "DISCORD_MCP_TOOLSETS",
+          "description": "Comma-separated toolsets to expose (e.g. discovery,messages,members). Unset or all exposes every tool.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "DISCORD_ALLOW_MASS_MENTIONS",
+          "description": "Let messages sent by this server ping @everyone and @here.",
+          "isRequired": false,
+          "format": "boolean",
+          "default": "false"
         }
       ]
     }
