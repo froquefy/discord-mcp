@@ -1,5 +1,6 @@
 import { test, mock, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { Collection, MessageType } from "discord.js";
 import { discord } from "../src/client.js";
 import { summarizeEmbed, embedText } from "../src/embeds.js";
 import messages from "../src/tools/messages.js";
@@ -38,6 +39,9 @@ function botMessage(embed: Record<string, unknown>) {
     createdTimestamp: createdAt.getTime(),
     attachments: { size: 0 },
     pinned: false,
+    type: MessageType.Default,
+    reference: null,
+    messageSnapshots: new Collection(),
   };
 }
 
@@ -111,6 +115,7 @@ test("search_messages matches a keyword that only appears inside an embed", asyn
 
 test("search_guild_messages maps raw REST embeds", async () => {
   mock.method(discord.rest, "get", async () => ({
+    total_results: 1,
     messages: [
       [
         {
@@ -134,4 +139,23 @@ test("search_guild_messages maps raw REST embeds", async () => {
     matches: { embeds: { footer?: string }[] }[];
   };
   assert.equal(matches[0].embeds[0].footer, "Suggestion #180");
+});
+
+test("fetch_webhook_message returns the message's embeds, not a count", async () => {
+  const { WebhookClient } = await import("discord.js");
+  const { default: webhooks } = await import("../src/tools/webhooks.js");
+  mock.method(WebhookClient.prototype, "fetchMessage", async () => ({
+    id: MESSAGE,
+    content: "",
+    embeds: [SUGGESTION],
+    timestamp: "2026-09-14T14:28:06.738000+00:00",
+  }));
+  const result = await webhooks.handlers.get("discord_fetch_webhook_message")!({
+    webhook_id: "666666666666666666",
+    webhook_token: "token",
+    message_id: MESSAGE,
+  });
+  assert.equal(result.isError, undefined, JSON.stringify(result.content));
+  const { embeds } = result.structuredContent as { embeds: { title?: string }[] };
+  assert.equal(embeds[0].title, "#180: Dodać end");
 });
