@@ -28,14 +28,14 @@ export interface ToolDefinition {
 
 /**
  * Standard response returned by every tool handler: a subset of the SDK's
- * `CallToolResult`. Handlers only ever emit text blocks; `structuredContent` is an
+ * `CallToolResult`. Handlers emit text blocks, and image blocks where a tool shows a picture; `structuredContent` is an
  * optional machine-readable mirror conforming to the tool's `outputSchema` when one
  * is declared. The index signature mirrors the SDK's passthrough `Result` (which
  * carries `_meta` and keeps the value assignable to `CallToolResult`).
  */
 export interface ToolResult {
   [key: string]: unknown;
-  content: { type: "text"; text: string }[];
+  content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }

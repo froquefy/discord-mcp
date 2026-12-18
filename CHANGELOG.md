@@ -4,6 +4,8 @@
 
 ### Added
 
+- `discord_send_file` sends 1 to 10 files (at most 10 MiB each) to a channel or thread, with optional text and a reply reference. Only files inside the folders named by the new `DISCORD_UPLOAD_DIRS` can be sent, checked after resolving symlinks; unset, the tool refuses. New toolset `files`
+- `discord_view_attachment` returns a message's image attachment as an MCP image block, so the model can look at a screenshot without the file touching disk. Only Discord's CDN hosts are fetched, PNG, JPEG, GIF and WebP up to 5 MiB
 - `discord_read_messages`, `discord_search_messages`, `discord_search_guild_messages`, `discord_fetch_pinned_messages`, `discord_read_dms` and `discord_fetch_webhook_message` return each message's embeds (title, url, description, color, author, fields, footer, image and thumbnail urls, timestamp). Bots such as suggestion, ticket and log bots usually leave `content` empty and put all their text in embeds, which these tools previously dropped, so bot messages read as blank
 - `discord_search_messages` matches its keyword against embed text as well as message content
 - `DISCORD_MCP_READ_ONLY=true` exposes only read-only tools, and `DISCORD_MCP_DISABLED_TOOLS` hides named tools while keeping the rest of their toolset. Every toolset mixes reads and writes, so `DISCORD_MCP_TOOLSETS` alone could not give a read-only server. Unknown tool names abort startup

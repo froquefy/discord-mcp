@@ -177,16 +177,17 @@ The server loads `.env` automatically via `dotenv`.
 
 ### Environment variables
 
-| Variable                      | Default | Description                                                                                                                                                                                                                                                     |
-| ----------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DISCORD_TOKEN`               | none    | **Required.** Bot token.                                                                                                                                                                                                                                        |
-| `DISCORD_MESSAGE_CONTENT`     | `true`  | Set to `false` to stop requesting the Message Content privileged gateway intent at connect time.                                                                                                                                                                |
-| `DISCORD_GUILD_MEMBERS`       | `true`  | Set to `false` to stop requesting the Server Members privileged gateway intent at connect time.                                                                                                                                                                 |
-| `DISCORD_MCP_TOOLSETS`        | `all`   | Comma-separated list of toolsets to expose, to keep the tool list small. Unset or `all` exposes every tool.                                                                                                                                                     |
-| `DISCORD_MCP_READ_ONLY`       | `false` | Set to `true` to expose only read-only tools (those annotated `readOnlyHint`) from the selected toolsets.                                                                                                                                                       |
-| `DISCORD_MCP_DISABLED_TOOLS`  | none    | Comma-separated tool names to hide and make uncallable, e.g. `discord_bulk_ban,discord_prune_members`. Unknown names make the server fail at startup.                                                                                                           |
-| `DISCORD_ALLOW_MASS_MENTIONS` | `false` | Set to `true` to let messages sent by this server (bot and webhook) ping `@everyone` / `@here`. Off by default so text the model relays from other users, or a prompt injection, cannot ping a whole server; user and role mentions always work.                |
-| `DISCORD_ALLOWED_GUILDS`      | all     | Comma-separated guild IDs the server may act on. When set, tool calls targeting any other guild are rejected, whether addressed by guild ID, channel ID, thread ID, webhook, or invite code, and DM tools only reach users who are members of an allowed guild. |
+| Variable                      | Default | Description                                                                                                                                                                                                                                                                      |
+| ----------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DISCORD_TOKEN`               | none    | **Required.** Bot token.                                                                                                                                                                                                                                                         |
+| `DISCORD_MESSAGE_CONTENT`     | `true`  | Set to `false` to stop requesting the Message Content privileged gateway intent at connect time.                                                                                                                                                                                 |
+| `DISCORD_GUILD_MEMBERS`       | `true`  | Set to `false` to stop requesting the Server Members privileged gateway intent at connect time.                                                                                                                                                                                  |
+| `DISCORD_MCP_TOOLSETS`        | `all`   | Comma-separated list of toolsets to expose, to keep the tool list small. Unset or `all` exposes every tool.                                                                                                                                                                      |
+| `DISCORD_MCP_READ_ONLY`       | `false` | Set to `true` to expose only read-only tools (those annotated `readOnlyHint`) from the selected toolsets.                                                                                                                                                                        |
+| `DISCORD_MCP_DISABLED_TOOLS`  | none    | Comma-separated tool names to hide and make uncallable, e.g. `discord_bulk_ban,discord_prune_members`. Unknown names make the server fail at startup.                                                                                                                            |
+| `DISCORD_ALLOW_MASS_MENTIONS` | `false` | Set to `true` to let messages sent by this server (bot and webhook) ping `@everyone` / `@here`. Off by default so text the model relays from other users, or a prompt injection, cannot ping a whole server; user and role mentions always work.                                 |
+| `DISCORD_ALLOWED_GUILDS`      | all     | Comma-separated guild IDs the server may act on. When set, tool calls targeting any other guild are rejected, whether addressed by guild ID, channel ID, thread ID, webhook, or invite code, and DM tools only reach users who are members of an allowed guild.                  |
+| `DISCORD_UPLOAD_DIRS`         | none    | Absolute folders (separated by `:`, `;` on Windows) that `discord_send_file` may send files from. Unset means uploads are off. Paths are resolved before the check, so a symlink or `..` out of a folder is refused; keep secrets (the bot token's config) out of these folders. |
 
 Since 2.1.1 the server no longer requests the `GuildMessages` intent at all: nothing here subscribes to message events, and every message this server returns is fetched over REST, which connection intents do not gate. That intent used to make discord.js cache every message flowing through every channel, together with its author, which grew unbounded on a long-running server. Cache sweepers now bound what remains. `DISCORD_MESSAGE_CONTENT` therefore only affects whether the Message Content intent is requested at connect time; it does not change what any tool returns.
 
@@ -194,7 +195,7 @@ These flags only control which gateway intents the server requests when identify
 
 Data access is governed by the **portal toggles**, not by these flags: this server reads everything over the REST API, which Discord gates on the portal setting alone. So with the portal toggles on, setting these flags to `false` loses nothing. With a portal toggle **off**, the corresponding data is restricted regardless of the flags: message bodies come back empty (`content`, `embeds`, `attachments`; except the bot's own messages, DMs, and messages that mention the bot) and member listing fails; enable the toggle in the portal to restore it.
 
-**Toolsets** (`DISCORD_MCP_TOOLSETS`): `discovery`, `messages`, `channels`, `permissions`, `members`, `roles`, `moderation`, `screening`, `stats`, `forums`, `webhooks`, `scheduled_events`, `invites`, `dm`. Example; `DISCORD_MCP_TOOLSETS=discovery,messages,members` exposes only the discovery, message, and member tools. Note: a toolset ships its whole module, including its destructive tools (`messages` includes bulk delete; `members` includes kick/ban); use `DISCORD_MCP_READ_ONLY`, `DISCORD_MCP_DISABLED_TOOLS`, `DISCORD_ALLOWED_GUILDS` and the dry-run defaults to bound them. Only the listed toolsets' tools are advertised and callable. Unknown names make the server fail at startup instead of silently exposing everything (an empty value counts as unset and exposes all).
+**Toolsets** (`DISCORD_MCP_TOOLSETS`): `discovery`, `messages`, `channels`, `permissions`, `members`, `roles`, `moderation`, `screening`, `stats`, `forums`, `webhooks`, `scheduled_events`, `invites`, `dm`, `files`. Example; `DISCORD_MCP_TOOLSETS=discovery,messages,members` exposes only the discovery, message, and member tools. Note: a toolset ships its whole module, including its destructive tools (`messages` includes bulk delete; `members` includes kick/ban); use `DISCORD_MCP_READ_ONLY`, `DISCORD_MCP_DISABLED_TOOLS`, `DISCORD_ALLOWED_GUILDS` and the dry-run defaults to bound them. Only the listed toolsets' tools are advertised and callable. Unknown names make the server fail at startup instead of silently exposing everything (an empty value counts as unset and exposes all).
 
 ---
 
@@ -216,7 +217,7 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 
 ---
 
-## Available Tools (101)
+## Available Tools (103)
 
 ### Discovery & Navigation (5 tools)
 
@@ -377,6 +378,13 @@ Data access is governed by the **portal toggles**, not by these flags: this serv
 | `discord_get_audit_log`               | Fetch the guild audit log              |
 | `discord_get_membership_screening`    | Get the membership screening form      |
 | `discord_update_membership_screening` | Update screening rules for new members |
+
+### Files (2 tools, toolset `files`)
+
+| Tool                      | Description                                                                                       |
+| ------------------------- | ------------------------------------------------------------------------------------------------- |
+| `discord_send_file`       | Send 1 to 10 files from the `DISCORD_UPLOAD_DIRS` folders, with optional text and reply reference |
+| `discord_view_attachment` | Return a message's image (PNG, JPEG, GIF, WebP, up to 5 MiB) as an image block; nothing on disk   |
 
 ### Stats (1 tool)
 
